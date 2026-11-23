@@ -1,0 +1,20 @@
+[package]
+name = "locus"
+description = "A coding agent started in a virtual terminal on this machine, its screen watched and typed into over Plexus."
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+publish = false
+
+[dependencies]
+plexus = { path = "../plexus", features = ["tokio", "tls"] }
+futures = "0.3"
+portable-pty = "0.9"
+vt100 = "0.15"
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+serde_json = "1"
+plexus-proto = { path = "../plexus-proto" }
+vt100 = "0.15"
