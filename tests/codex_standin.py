@@ -54,6 +54,15 @@ def notify(method, **fields):
     send(observer, {"method": method, "params": {"threadId": "parent", "turnId": "turn", **fields}})
 
 
+async def stream_benchmark(writer):
+    tick = 0
+    while not writer.is_closing():
+        tick += 1
+        notify("item/agentMessage/delta", itemId="bench", delta=f"tick {tick} ")
+        await writer.drain()
+        await asyncio.sleep(0.05)
+
+
 async def serve(reader, writer):
     global screen, observer, refused, joined
     try:
@@ -133,6 +142,9 @@ async def serve(reader, writer):
             send(writer, {"id": msg["id"], "result": result})
             if method == "thread/turns/list" and result["nextCursor"] is None:
                 joined += 1
+                if os.environ.get("BENCH_TIMES"):
+                    await stream_benchmark(writer)
+                    return
                 if joined == 1:
                     send(writer, {"method": "item/agentMessage/delta", "params": {"threadId": "child", "delta": "CHILD SECRET"}})
                     notify("item/agentMessage/delta", itemId="msg", delta="first")

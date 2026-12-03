@@ -8,6 +8,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex, MutexGuard, mpsc as std_mpsc};
 use std::time::Duration;
@@ -25,8 +26,33 @@ use super::{Backend, Event, Events, Size, Snapshot, Spec, Status, Terminal};
 const GRACE: Duration = Duration::from_secs(3);
 /// How long the output still read after the program ends may take.
 const DRAIN: Duration = Duration::from_millis(500);
-/// Lines kept above the screen. Not sent yet: the snapshot is the screen.
+/// Lines kept above the screen as the session log is drawn.
 const SCROLLBACK: usize = 1000;
+const RECORD_BYTES: usize = 64 * 1024;
+
+fn reader(master: &dyn MasterPty) -> io::Result<File> {
+    let fd = master.as_raw_fd().ok_or_else(|| failed("missing PTY descriptor"))?;
+    // Give the reader ownership of its duplicate, including while stop/exit
+    // removes the master from the shared session.
+    Ok(File::from(unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?))
+}
+
+// A PTY may split one write into reads of about 4 KiB. Block for the
+// first byte only, then drain what is readable into this same log record.
+fn read_record(reader: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut n = reader.read(buf)?;
+    let mut fd = libc::pollfd { fd: reader.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    while n > 0 && n < buf.len() {
+        if unsafe { libc::poll(&mut fd, 1, 0) } != 1 || fd.revents & libc::POLLIN == 0 {
+            break;
+        }
+        match reader.read(&mut buf[n..]) {
+            Ok(0) | Err(_) => break,
+            Ok(more) => n += more,
+        }
+    }
+    Ok(n)
+}
 
 /// Starts programs in pseudo-terminals of this process.
 #[derive(Default)]
@@ -94,6 +120,34 @@ impl Log {
 }
 
 impl State {
+    fn attach(&mut self) -> Snapshot {
+        let mut snapshot = self.snapshot();
+        if snapshot.alternate { return snapshot; }
+        // The parser is the rendered view of the same ordered output log.
+        // Send at most one previous page and 16K cells. Sending rendered
+        // rows avoids replaying partial escapes, queries and old OSCs.
+        let Size { rows, cols } = snapshot.size;
+        self.parser.set_scrollback(usize::from(rows).min(16_384 / usize::from(cols)));
+        let past = self.parser.screen();
+        let count = past.scrollback();
+        if count != 0 {
+            let mut ansi = Vec::new();
+            for (i, row) in past.rows_formatted(0, cols).take(count).enumerate() {
+                if i == 0 || !past.row_wrapped(i as u16 - 1) {
+                    write!(ansi, "\x1b[{};1H", i + 1).unwrap();
+                }
+                ansi.extend_from_slice(b"\x1b[0m");
+                ansi.extend(row);
+            }
+            write!(ansi, "\x1b[{rows};1H").unwrap();
+            for _ in 0..count { ansi.extend_from_slice(b"\r\n"); }
+            ansi.append(&mut snapshot.ansi);
+            snapshot.ansi = ansi;
+        }
+        self.parser.set_scrollback(0);
+        snapshot
+    }
+
     fn event(&self, offset: u64) -> Option<Event> {
         if offset > self.log.records.len() as u64 {
             return Some(Event::Failed("offset is past the end of the terminal log".into()));
@@ -168,7 +222,7 @@ impl Session {
         // it started have closed it, reading ends.
         drop(pair.slave);
         let pid = child.process_id();
-        let mut reader = pair.master.try_clone_reader().map_err(failed)?;
+        let mut reader = reader(&*pair.master)?;
         let mut writer = pair.master.take_writer().map_err(failed)?;
         let (typed, keys) = std_mpsc::channel::<Vec<u8>>();
         let shared = Arc::new(Shared {
@@ -196,9 +250,10 @@ impl Session {
         let (drained, drain) = std_mpsc::channel::<()>();
         let reading = shared.clone();
         std::thread::Builder::new().name("locus-read".into()).spawn(move || {
-            let mut buf = vec![0u8; 64 * 1024];
+            let mut buf = vec![0u8; RECORD_BYTES];
             loop {
-                let n = match reader.read(&mut buf) {
+                let n = match read_record(&mut reader, &mut buf) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
@@ -288,8 +343,8 @@ impl Terminal for Session {
     }
 
     fn watch(&self, after: Option<u64>) -> (Option<Snapshot>, Events) {
-        let state = self.shared.lock();
-        let first = after.is_none().then(|| state.snapshot());
+        let mut state = self.shared.lock();
+        let first = after.is_none().then(|| state.attach());
         let offset = after.unwrap_or(state.log.records.len() as u64);
         let changed = state.log.changed.subscribe();
         let shared = self.shared.clone();
@@ -402,4 +457,33 @@ pub fn in_session(leader: u32) -> Vec<u32> {
 /// portable-pty's errors are `anyhow::Error`; only their text is kept.
 fn failed(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readable_redraw_is_one_record_and_lone_byte_needs_no_followup() {
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut input = reader(&*pair.master).unwrap();
+        let mut slave = File::options().write(true).open(pair.master.tty_name().unwrap()).unwrap();
+        let mut redraw = b"\x1b[2J\x1b[H".to_vec();
+        for row in 1..=40 {
+            write!(redraw, "\x1b[{row};1H{}", "x".repeat(120)).unwrap();
+        }
+        slave.write_all(&redraw).unwrap();
+        let (tx, rx) = std_mpsc::channel();
+        let read = std::thread::spawn(move || {
+            let mut buffer = vec![0; RECORD_BYTES];
+            for _ in 0..2 {
+                let n = read_record(&mut input, &mut buffer).unwrap();
+                tx.send(buffer[..n].to_vec()).unwrap();
+            }
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), redraw);
+        slave.write_all(b"x").unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), b"x");
+        read.join().unwrap();
+    }
 }
