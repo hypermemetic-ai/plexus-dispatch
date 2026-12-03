@@ -8,11 +8,13 @@
 
 pub mod pty;
 mod queries;
+pub use queries::DisplayFilter;
 
 use std::io;
 use std::path::PathBuf;
 
-use futures::channel::{mpsc, oneshot};
+use futures::channel::oneshot;
+use futures::stream::BoxStream;
 
 /// Columns and rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,10 +29,8 @@ pub struct Spec {
     /// The program and its arguments, as argv: no shell reads them.
     pub argv: Vec<String>,
     pub cwd: PathBuf,
-    /// Set in the program's environment, over what this process has.
-    pub env: Vec<(String, String)>,
-    /// Taken out of the program's environment.
-    pub env_remove: Vec<String>,
+    /// Explicit environment from the machine's configuration.
+    pub env: std::collections::BTreeMap<String, String>,
     pub size: Size,
 }
 
@@ -44,6 +44,7 @@ pub enum Status {
 /// The screen as it is: enough for a renderer that starts empty to draw it.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
+    pub offset: u64,
     pub size: Size,
     /// Zero-based.
     pub cursor: (u16, u16),
@@ -67,12 +68,11 @@ pub enum Event {
     Resized(Size),
     /// The program ended; nothing follows.
     Ended(Status),
+    Failed(String),
 }
 
-/// A watcher's events. It ends after [`Event::Ended`]; it also ends, without
-/// one, when the watcher fell too far behind, and then a new
-/// [`Terminal::watch`] gives a fresh snapshot to start over from.
-pub type Events = mpsc::Receiver<Event>;
+/// Events from an independent reader of the session log.
+pub type Events = BoxStream<'static, Event>;
 
 /// A program in a terminal.
 pub trait Terminal: Send + Sync {
@@ -83,7 +83,7 @@ pub trait Terminal: Send + Sync {
     fn status(&self) -> Status;
     fn snapshot(&self) -> Snapshot;
     /// The screen now and every event after it, with nothing lost between.
-    fn watch(&self) -> (Snapshot, Events);
+    fn watch(&self, after: Option<u64>) -> (Option<Snapshot>, Events);
     /// Send bytes to the program, as typed.
     fn write(&self, bytes: Vec<u8>) -> io::Result<()>;
     fn resize(&self, size: Size) -> io::Result<()>;

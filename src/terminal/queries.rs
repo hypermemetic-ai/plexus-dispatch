@@ -7,6 +7,7 @@
 //! the output is answered from the screen as it stands once the bytes
 //! before the query are drawn.
 
+use std::borrow::Cow;
 use vt100::Screen;
 
 /// What was asked.
@@ -82,6 +83,13 @@ impl Scanner {
     /// The queries in `bytes`, each with the offset just past its last byte.
     pub fn scan(&mut self, bytes: &[u8]) -> Vec<(usize, Query)> {
         let mut found = Vec::new();
+        self.visit(bytes, |end, _, query| found.push((end, query)));
+        found
+    }
+
+    // Each complete query's end in this chunk and its full length (even
+    // when its start was in the previous chunk).
+    fn visit(&mut self, bytes: &[u8], mut found: impl FnMut(usize, usize, Query)) {
         for (i, &b) in bytes.iter().enumerate() {
             let state = std::mem::take(&mut self.state);
             self.state = match state {
@@ -101,7 +109,7 @@ impl Scanner {
                 State::Csi(mut seq) => {
                     if (0x40..=0x7e).contains(&b) {
                         if let Some(q) = csi(&seq, b) {
-                            found.push((i + 1, q));
+                            found(i + 1, seq.len() + 3, q);
                         }
                         State::Ground
                     } else if b == 0x1b {
@@ -115,7 +123,7 @@ impl Scanner {
                 }
                 State::Osc(mut seq) => match b {
                     0x07 => {
-                        found.extend(osc(&seq, true).map(|q| (i + 1, q)));
+                        if let Some(q) = osc(&seq, true) { found(i + 1, seq.len() + 3, q); }
                         State::Ground
                     }
                     0x1b => State::OscEsc(seq),
@@ -127,7 +135,7 @@ impl Scanner {
                 },
                 State::OscEsc(seq) => {
                     if b == b'\\' {
-                        found.extend(osc(&seq, false).map(|q| (i + 1, q)));
+                        if let Some(q) = osc(&seq, false) { found(i + 1, seq.len() + 4, q); }
                         State::Ground
                     } else if b == b'[' {
                         State::Csi(Vec::new())
@@ -137,7 +145,42 @@ impl Scanner {
                 }
             };
         }
-        found
+    }
+}
+
+/// A physical terminal displaying the PTY must not send another answer to
+/// requests locus already answered. Hold only the unfinished escape sequence
+/// between chunks. Other escape sequences pass through byte-for-byte.
+#[derive(Default)]
+pub struct DisplayFilter {
+    scanner: Scanner,
+    pending: Vec<u8>,
+}
+
+impl DisplayFilter {
+    pub fn render<'a>(&mut self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
+        if self.pending.is_empty() && !bytes.contains(&0x1b) {
+            return Cow::Borrowed(bytes);
+        }
+        let prior = self.pending.len();
+        self.pending.extend_from_slice(bytes);
+        let mut rendered = Vec::with_capacity(self.pending.len());
+        let mut start = 0;
+        self.scanner.visit(bytes, |end, len, _| {
+            let end = prior + end;
+            rendered.extend_from_slice(&self.pending[start..end - len]);
+            start = end;
+        });
+        let held = match &self.scanner.state {
+            State::Ground => 0,
+            State::Esc => 1,
+            State::Csi(seq) | State::Osc(seq) => seq.len() + 2,
+            State::OscEsc(seq) => seq.len() + 3,
+        };
+        let end = self.pending.len() - held;
+        rendered.extend_from_slice(&self.pending[start..end]);
+        self.pending.drain(..end);
+        Cow::Owned(rendered)
     }
 }
 
@@ -182,6 +225,20 @@ mod tests {
         assert_eq!(s.scan(b"nmore\x1b[c\x1b]11;?\x07"), vec![(1, Query::Cursor { private: false }), (8, Query::Primary), (15, Query::Colour(11, true))]);
         assert_eq!(s.scan(b"\x1b[?2026$p\x1b[31m\x1b[>c"), vec![(9, Query::Mode("2026".into())), (18, Query::Secondary)]);
         assert_eq!(s.scan(b"\x1b]10;?\x1b\\"), vec![(8, Query::Colour(10, false))]);
+    }
+
+    #[test]
+    fn physical_display_omits_answered_queries_across_every_split() {
+        let original = b"a\x1b[31m\x1b[6nb\x1b]10;?\x1b\\\x1b]11;?\x07c\x1b[9nd\x1b[0m";
+        let expected = b"a\x1b[31mbc\x1b[9nd\x1b[0m";
+        for width in 1..=original.len() {
+            let mut filter = DisplayFilter::default();
+            let mut rendered = Vec::new();
+            for part in original.chunks(width) {
+                rendered.extend_from_slice(&filter.render(part));
+            }
+            assert_eq!(rendered, expected);
+        }
     }
 
     #[test]

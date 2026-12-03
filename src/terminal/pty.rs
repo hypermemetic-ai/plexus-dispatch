@@ -2,23 +2,24 @@
 //!
 //! Three threads per session, none of them the activation's: one reads the
 //! program's output, draws it into the model, answers the queries in it and
-//! hands it to every watcher; one writes what is typed; one waits for the
+//! appends it to the shared log; one writes what is typed; one waits for the
 //! program to end. The activation's thread only takes a lock to read the
 //! screen or to add a watcher.
 
+use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex, MutexGuard, mpsc as std_mpsc};
 use std::time::Duration;
 
-use futures::channel::{mpsc, oneshot};
+use futures::channel::oneshot;
+use futures::StreamExt;
+use tokio::sync::watch;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use super::queries::Scanner;
 use super::{Backend, Event, Events, Size, Snapshot, Spec, Status, Terminal};
 
-/// How many events a watcher may have waiting before it is cut off and
-/// has to start over from a fresh snapshot.
-const BACKLOG: usize = 4096;
 /// How long a program has, after the hang-up and the terminate signal, before
 /// it is killed.
 const GRACE: Duration = Duration::from_secs(3);
@@ -40,7 +41,7 @@ impl Backend for Pty {
 struct State {
     parser: vt100::Parser,
     scanner: Scanner,
-    watchers: Vec<mpsc::Sender<Event>>,
+    log: Log,
     status: Status,
     /// What writes to the program; gone once it has ended.
     writer: Option<std_mpsc::Sender<Vec<u8>>>,
@@ -59,11 +60,58 @@ impl Shared {
     }
 }
 
+/// Store output once. Readers keep an event offset without queuing copies of
+/// the terminal output or holding up the PTY. The anonymous file lives as
+/// long as this session does (ended sessions are kept by the registry).
+enum Record {
+    Output { at: u64, len: usize },
+    Resized(Size),
+}
+
+struct Log {
+    file: File,
+    length: u64,
+    records: Vec<Record>,
+    error: Option<String>,
+    changed: watch::Sender<()>,
+}
+
+impl Log {
+    fn output(&mut self, bytes: &[u8]) {
+        if self.error.is_some() {
+            return;
+        }
+        match self.file.write_all(bytes) {
+            Ok(()) => {
+                self.records.push(Record::Output { at: self.length, len: bytes.len() });
+                self.length += bytes.len() as u64;
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+        self.changed.send_replace(());
+    }
+}
+
 impl State {
-    fn send(&mut self, event: Event) {
-        // A watcher that is gone, or so far behind that its backlog is full,
-        // is dropped; the second starts over from a snapshot.
-        self.watchers.retain_mut(|w| w.try_send(event.clone()).is_ok());
+    fn event(&self, offset: u64) -> Option<Event> {
+        if offset > self.log.records.len() as u64 {
+            return Some(Event::Failed("offset is past the end of the terminal log".into()));
+        }
+        match self.log.records.get(offset as usize) {
+            Some(Record::Output { at, len }) => {
+                let mut bytes = vec![0; *len];
+                Some(match self.log.file.read_exact_at(&mut bytes, *at) {
+                    Ok(()) => Event::Output(bytes),
+                    Err(e) => Event::Failed(e.to_string()),
+                })
+            }
+            Some(Record::Resized(size)) => Some(Event::Resized(*size)),
+            None => match &self.log.error {
+                Some(error) => Some(Event::Failed(error.clone())),
+                None if self.status == Status::Running => None,
+                None => Some(Event::Ended(self.status.clone())),
+            },
+        }
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -82,6 +130,7 @@ impl State {
             .collect::<Vec<_>>()
             .join("\n");
         Snapshot {
+            offset: self.log.records.len() as u64,
             size: Size { cols, rows },
             cursor: screen.cursor_position(),
             cursor_hidden: screen.hide_cursor(),
@@ -104,12 +153,12 @@ fn pty_size(size: Size) -> PtySize {
 
 impl Session {
     pub fn start(spec: Spec) -> io::Result<Session> {
+        let log = Log { file: tempfile::tempfile()?, records: Vec::new(), length: 0, error: None, changed: watch::channel(()).0 };
         let pair = native_pty_system().openpty(pty_size(spec.size)).map_err(failed)?;
         let mut cmd = CommandBuilder::from_argv(spec.argv.iter().map(Into::into).collect());
         cmd.cwd(&spec.cwd);
-        for key in &spec.env_remove {
-            cmd.env_remove(key);
-        }
+        cmd.env_clear();
+        cmd.env("SHELL", "/bin/sh");
         for (key, value) in &spec.env {
             cmd.env(key, value);
         }
@@ -126,7 +175,7 @@ impl Session {
             state: Mutex::new(State {
                 parser: vt100::Parser::new(spec.size.rows, spec.size.cols, SCROLLBACK),
                 scanner: Scanner::default(),
-                watchers: Vec::new(),
+                log,
                 status: Status::Running,
                 writer: Some(typed),
                 master: Some(pair.master),
@@ -154,6 +203,9 @@ impl Session {
                 let bytes = &buf[..n];
                 let mut state = reading.lock();
                 let state = &mut *state;
+                if state.status != Status::Running {
+                    break;
+                }
                 // Draw up to each query, then answer it from that screen.
                 let mut from = 0;
                 for (end, query) in state.scanner.scan(bytes) {
@@ -164,7 +216,7 @@ impl Session {
                     }
                 }
                 state.parser.process(&bytes[from..]);
-                state.send(Event::Output(bytes.to_vec()));
+                state.log.output(bytes);
             }
             let _ = drained.send(());
         })?;
@@ -183,8 +235,7 @@ impl Session {
             let stopped = {
                 let mut state = waiting.lock();
                 state.status = status.clone();
-                state.send(Event::Ended(status.clone()));
-                state.watchers.clear();
+                state.log.changed.send_replace(());
                 state.writer = None;
                 state.master = None;
                 std::mem::take(&mut state.stopped)
@@ -223,16 +274,24 @@ impl Terminal for Session {
         self.shared.lock().snapshot()
     }
 
-    fn watch(&self) -> (Snapshot, Events) {
-        let mut state = self.shared.lock();
-        let (mut tx, rx) = mpsc::channel(BACKLOG);
-        match &state.status {
-            Status::Running => state.watchers.push(tx),
-            ended => {
-                let _ = tx.try_send(Event::Ended(ended.clone()));
+    fn watch(&self, after: Option<u64>) -> (Option<Snapshot>, Events) {
+        let state = self.shared.lock();
+        let first = after.is_none().then(|| state.snapshot());
+        let offset = after.unwrap_or(state.log.records.len() as u64);
+        let changed = state.log.changed.subscribe();
+        let shared = self.shared.clone();
+        let events = futures::stream::unfold(Some((shared, offset, changed)), |reader| async move {
+            let (shared, offset, mut changed) = reader?;
+            loop {
+                let event = shared.lock().event(offset);
+                if let Some(event) = event {
+                    let next = matches!(event, Event::Output(_) | Event::Resized(_)).then_some((shared, offset + 1, changed));
+                    return Some((event, next));
+                }
+                changed.changed().await.ok()?;
             }
-        }
-        (state.snapshot(), rx)
+        });
+        (first, events.boxed())
     }
 
     fn write(&self, bytes: Vec<u8>) -> io::Result<()> {
@@ -249,7 +308,10 @@ impl Terminal for Session {
         };
         master.resize(pty_size(size)).map_err(failed)?;
         state.parser.set_size(size.rows, size.cols);
-        state.send(Event::Resized(size));
+        if state.log.error.is_none() {
+            state.log.records.push(Record::Resized(size));
+        }
+        state.log.changed.send_replace(());
         Ok(())
     }
 

@@ -15,10 +15,11 @@ recording are not carried over.
 
 | method | parameters | answers |
 |---|---|---|
-| `start` | `kind` (`claude` \| `codex`), `cwd` (absolute, existing), `name?`, `cols?` (120), `rows?` (40) | `session` |
+| `start` | `kind` (machine-listed program name), `cwd` (machine-listed folder), `name?`, `cols?` (120), `rows?` (40) | `session` |
 | `sessions` | | every `session`, running or ended, oldest first |
 | `screen` | `id` | `snapshot`: the screen now (an ended session's last one) |
-| `watch` | `id` | a stream of `frame`: `screen` first, then `output`, `resized`, `ended` |
+| `watch` | `id`, `after?` | the screen now or events after an offset, then live output, resizes and exit |
+| `write` | `id`, `keys` (bytes) | number of bytes accepted |
 | `type` | `id`, and bytes streamed in (`Input<Bytes>`) | how many bytes went in, when the input ends |
 | `resize` | `id`, `cols`, `rows` | `session` |
 | `stop` | `id` | `session`, once it has ended |
@@ -26,20 +27,19 @@ recording are not carried over.
 - **session**: `id`, `name`, `kind`, `cwd`, `started` (ms since the epoch),
   `cols`, `rows`, `alive`, `exit-code` or `signal` once ended, `pid` (also
   its process group and session).
-- **snapshot**: `cols`, `rows`, `cursor-row`, `cursor-col` (zero-based),
+- **snapshot**: `offset` (last output or resize drawn), `cols`, `rows`, `cursor-row`, `cursor-col` (zero-based),
   `cursor-hidden`, `alternate` (on the alternate screen), `title`, `ansi`
   (bytes: escape sequences that draw the screen, colours, attributes, input
   modes, title and cursor included, into an empty terminal of that size; an
   xterm-style renderer writes them as they are) and `text` (the rows as plain
   text).
-- **frame**: `screen` (a snapshot; the first item, and again if the watcher
-  fell more than 4096 frames behind and starts over), `output` (bytes as the
-  program wrote them), `resized {cols, rows}`, `ended {exit-code, signal}`
-  (the last item), `missing` (no such session; the only item).
-- **errors**: `not-found`, `ended` (no more input or resize), `no-directory`,
-  `bad-size` (cols 10–1000, rows 2–500), `failed`. A kind it does not know is
-  refused before anything runs (`invalid-params`, naming `claude` and
-  `codex`).
+- A watch opened without `after` starts with `screen`. Each `output` or
+  `resized` item advances the offset by one. Passing `after: 0` replays
+  the log from its first record. `ended` reports the exit code or signal,
+  `missing` identifies an unknown session and `failed` reports log I/O
+  errors or an offset beyond the end.
+- A start outside the launch list or mutation by a watching-only device
+  answers `refused`. Size bounds are 10–1000 columns and 2–500 rows.
 
 A session that exits on its own is `ended` in its watches and in `sessions`,
 and its last screen stays readable. `stop` hangs up on the program and sends
@@ -47,6 +47,28 @@ it `SIGTERM`, with everything in its process group and in its session (a
 shell puts each job in a group of its own); what is left after three seconds
 is killed. When the program ends, by `stop` or by itself, whatever it left in
 its group or session is ended too, and the terminal is freed.
+
+## Configure launches
+
+On the machine, create a JSON file naming the programs and exact folders
+available to callers. Supply the absolute executable path and any fixed
+arguments locally. For example, after substituting the installed paths:
+
+```json
+{
+  "programs": {"claude": ["/opt/bin/claude"], "codex": ["/opt/bin/codex"]},
+  "folders": ["/home/person/project"],
+  "env": {"TERM": "xterm-256color", "HOME": "/home/person", "PATH": "/usr/bin:/bin"}
+}
+```
+
+The standalone binary reads this file at startup from `LOCUS_CONFIG`.
+An absent file or empty list disables launches. Both folder names are
+resolved by the machine and must match exactly. The child starts in the
+checked directory held open through spawn. Its initial environment is
+`SHELL=/bin/sh` plus the file's explicit values, including any override
+of `SHELL`. The integrated local relay supplies this same configuration
+through its own startup path.
 
 ## Run it
 
@@ -60,7 +82,7 @@ and stdout, to the process that started it.
 cargo build
 target/debug/locus key ~/.plexus/keys/locus.key        # makes a key (0600) if absent; prints its principal
 target/debug/locus key ~/.plexus/keys/me.key           # the caller's
-target/debug/locus --wss 127.0.0.1:4617 --key-file ~/.plexus/keys/locus.key --allow-key key:…me…
+LOCUS_CONFIG=/path/to/locus.json target/debug/locus --wss 127.0.0.1:4617 --key-file ~/.plexus/keys/locus.key --allow-key key:…me…
 ```
 
 With axon (`../axon`), pinned both ways:
@@ -109,79 +131,34 @@ Both remember the answer, so the question comes once per folder.
   the laptop) is undecided; this one was chosen for the first build because
   it needs nothing installed, owns its process group, and gives the screen
   model and the byte stream from one place with no ordering gap between them.
-- **A late watcher misses nothing**: the snapshot is taken and the watcher
-  added under the same lock the reading thread draws under, so the first
-  output a watcher gets is the first after its snapshot.
+- A snapshot and its offset are taken under the lock that draws the
+  screen and appends output. Each reader follows the shared anonymous
+  temporary file with its own offset. Ended sessions remain readable
+  until the service exits. The file grows with the PTY output. An
+  in-memory index records each output position and resize.
 - **Queries are answered here.** An agent's interface asks its terminal
   where the cursor is, what it is, how large it is and what its colours are,
   and some wait for the answer before they draw. Nobody is at this terminal,
   so the model answers each from the screen as it stands at that byte
   (`terminal/queries.rs`). A renderer that answers queries itself (xterm.js
   does) must not send its answers as typing, or the program reads two.
-- **The agent's environment** is this process's, with `TERM=xterm-256color`
-  and `COLORTERM=truecolor`, less what says it is already inside another
-  agent or multiplexer (when locus is started from a Claude Code session,
-  Claude Code otherwise turns its transcripts off and inherits that
-  session's messaging credentials).
-- Methods run on the activation's own thread (a `LocalPool`, no tokio), so
-  everything that blocks (reading, writing, waiting for the program) is on
-  threads of its own; the activation only takes a lock.
-
 ## Tests
 
 ```sh
-cargo test     # the activation over an in-memory connection, /bin/sh standing in for the agent
+cargo test --locked --test shell
+cargo test --locked --lib terminal::queries::tests
 ```
 
-Start, list and refuse; type a command and see its output; a late watcher's
-first item is the screen with that output, drawn from its `ansi` into an
-empty terminal; two watchers, one leaving; resize, seen by the watcher and by
-`stty size`; stop, with two background jobs in groups of their own, leaves
-nothing in the session; a shell that exits on its own is reported with its
-code and its last screen stays readable; a cursor-position query is
-answered.
+The integration tests copy a stand-in into a temporary launch directory
+and exercise the native activation over Plexus. They check launch
+restrictions, actual child arguments and environment, streamed input
+during a downgrade, separate live and replay cursors, resize, process
+group cleanup and query replies.
 
-## Open
+The relay's sealed browser channel and the owner's terminal share this
+activation on the machine. See the sibling [simple-relay README](../simple-relay/README.md).
 
-Not built: menger reaching this activation, and menger's page drawing the
-terminal. What that needs:
-
-- **A way across the laptop's outbound connection.** Today the laptop
-  attaches to menger's `agent` activation with `agent attach`, a duplex
-  stream of ACP JSON-RPC envelopes (`Input<AcpMessage> -> Stream<AcpMessage>`,
-  each a `json` string up to 1 MiB, validated as JSON-RPC 2.0). Terminal
-  frames are not ACP messages, and instructions (start, type, resize, stop)
-  are calls the page makes, not messages the agent sends. Either the relay
-  carries a second kind of item beside ACP (a terminal frame, an
-  instruction, each tagged with a session), or the laptop offers this
-  activation itself to menger over the same connection, and menger mounts
-  it as a held child (`Remote`) at a place under the person, so the page
-  calls `locus.watch` and `locus.type` through menger as it would any
-  activation. The second keeps one shape for every call and lets credit and
-  cancel cross each hop as they do now; it needs the laptop's connection to
-  serve calls in the other direction, which the ACP rendezvous does not.
-- **Who may call.** Only the person the laptop is attached as: menger checks
-  that before a call is passed on, and the laptop admits only menger's key
-  (as `--allow-key` does here). A caller's identity crossing the hop is
-  `Remote::wss_for_caller` and `trust_forwarder` in `../plexus`.
-- **Frames on a page.** `output` is raw bytes; a page writes them to
-  xterm.js as they are, and `screen.ansi` into a fresh one first. Bytes are
-  base64 in JSON today; a WebSocket can carry them raw. The watch sends every
-  byte; a page that is slow is cut off at 4096 frames and starts over from a
-  new snapshot, which is the right shape for a browser tab that sleeps.
-  Scrollback is kept (1000 lines) but not sent: a snapshot is the screen.
-- **Keys from a page.** xterm.js's `onData` is what to send to `type`, minus
-  its answers to terminal queries (this side answers those). A page's
-  `type` is one long call with input streamed in, not one call a key.
-- **The ACP chat and the terminal.** The same agent can be run under ACP
-  (`claude-agent-acp`) or in a terminal, not both at once: they are two
-  programs. Seeing one session two ways would need the agent to offer both.
-- **Sessions outlive nothing.** They are held in this process; restarting it
-  ends them all. A multiplexer backend would keep them.
-- **Size.** Each terminal has one size. Two pages of different sizes
-  watching one session need a rule (the last to resize wins, today).
-
-Part of Plexus, built from scratch. Its sibling crates are expected beside
-it: `../plexus`, `../plexus-macros`, `../plexus-proto`.
+Part of Plexus. This Linux backend uses `/proc` for process-group cleanup
+and directory descriptors.
 
 MIT.

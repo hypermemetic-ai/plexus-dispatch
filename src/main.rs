@@ -48,7 +48,8 @@ fn run() -> io::Result<()> {
             }
         }
     }
-    plexus::main(locus::locus::Locus::default())
+    let programs = std::env::var_os("LOCUS_CONFIG").map(|p| locus::Programs::load(p.as_ref())).transpose()?.unwrap_or_default();
+    plexus::main(locus::locus::Locus::new(Box::new(locus::terminal::pty::Pty), programs))
 }
 
 /// A new Ed25519 seed written to `path` (0600) unless a key is there, and
