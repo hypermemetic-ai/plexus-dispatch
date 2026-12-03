@@ -6,6 +6,7 @@ pub mod terminal;
 mod claude;
 mod codex;
 mod events;
+mod images;
 mod programs;
 pub use programs::Programs;
 
@@ -190,7 +191,11 @@ pub mod locus {
             let log = EventLog::new(&id, agent.map_or("", Agent::name));
             let (term, screen) = launch(self.registry.backend.as_ref(), spec, agent, screen, log.clone())
                 .map_err(|e| LocusError::Failed(e.to_string()))?;
-            let held = Held { id, name, kind, agent, screen, cwd, started: now_ms(), term: Arc::from(term), log };
+            let images = Arc::new(images::Images::default());
+            let ended = images.clone();
+            let term: Arc<dyn Terminal> = Arc::from(term);
+            term.on_exit(Box::new(move || ended.close()));
+            let held = Held { id, name, kind, agent, screen, cwd, started: now_ms(), term, log, images };
             let session = describe(&held);
             self.registry.sessions.lock().unwrap().push(held);
             Ok(session)
@@ -238,6 +243,21 @@ pub mod locus {
             let count = keys.len() as u64;
             self.term(&id)?.write(keys).map_err(|e| write_error(&id, e))?;
             Ok(count)
+        }
+
+        /// Keep one PNG, JPEG, GIF or WebP image for a session's program to
+        /// read and answer its path. The machine picks the name. The file
+        /// goes when the session ends.
+        pub fn attach(&self, id: String, image: Bytes) -> Result<String, LocusError> {
+            self.require_write()?;
+            let kind = images::kind(&image).ok_or_else(|| LocusError::Refused("not a PNG, JPEG, GIF or WebP image".into()))?;
+            let held = {
+                let sessions = self.registry.sessions.lock().unwrap();
+                let held = sessions.iter().find(|h| h.id == id).ok_or_else(|| LocusError::NotFound(id.clone()))?;
+                if held.term.status() != Status::Running { return Err(LocusError::Ended(id)); }
+                held.images.clone()
+            };
+            held.keep(&image, kind)
         }
 
         /// Type into a session: the bytes streamed in, as they come.
@@ -291,6 +311,7 @@ struct Held {
     agent: Option<Agent>,
     screen: bool,
     log: Arc<EventLog>,
+    images: Arc<images::Images>,
 }
 
 impl Locus {
