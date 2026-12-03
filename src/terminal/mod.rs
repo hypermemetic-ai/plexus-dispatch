@@ -81,6 +81,8 @@ pub trait Terminal: Send + Sync {
     fn pid(&self) -> Option<u32>;
     fn size(&self) -> Size;
     fn status(&self) -> Status;
+    /// Register cleanup to run once the program has ended and its output has drained.
+    fn on_exit(&self, done: Box<dyn FnOnce() + Send>);
     fn snapshot(&self) -> Snapshot;
     /// The screen now and every event after it, with nothing lost between.
     fn watch(&self, after: Option<u64>) -> (Option<Snapshot>, Events);

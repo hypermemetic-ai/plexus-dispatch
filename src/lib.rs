@@ -3,11 +3,17 @@
 
 pub mod terminal;
 
+mod claude;
+mod codex;
+mod events;
 mod programs;
 pub use programs::Programs;
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
+
+use events::EventLog;
+use programs::Agent;
 
 use terminal::{Backend, Event, Size, Spec, Status, Terminal};
 
@@ -15,6 +21,7 @@ struct Registry {
     backend: Box<dyn Backend>,
     programs: Programs,
     sessions: Mutex<Vec<Held>>,
+    next_id: AtomicU64,
 }
 
 const DEFAULT_SIZE: Size = Size { cols: 120, rows: 40 };
@@ -29,13 +36,15 @@ fn now_ms() -> u64 {
 pub mod locus {
     use super::*;
     use futures::{Stream, StreamExt};
-    use plexus::{Bytes, Input};
+    use plexus::{Bytes, Input, Json};
 
     /// A session: one agent in one terminal.
     pub struct Session {
         pub id: String,
         pub name: Option<String>,
         pub kind: String,
+        pub agent: Option<String>,
+        pub screen: bool,
         /// The directory it was started in.
         pub cwd: String,
         /// When it started, in milliseconds since the Unix epoch.
@@ -49,6 +58,17 @@ pub mod locus {
         pub signal: Option<String>,
         /// Its process id, which is also its process group and session.
         pub pid: Option<u32>,
+    }
+
+    /// One item of native agent JSON, or a gap when records were lost.
+    pub struct AgentItem {
+        pub session: String,
+        pub offset: u64,
+        /// Milliseconds since the Unix epoch.
+        pub time: u64,
+        pub agent: String,
+        pub kind: String,
+        pub data: Json,
     }
 
     /// The screen as it is now: enough for a renderer that starts empty to
@@ -122,7 +142,7 @@ pub mod locus {
         /// `programs`.
         pub fn new(backend: Box<dyn Backend>, programs: Programs) -> Locus {
             Locus {
-                registry: Arc::new(Registry { backend, programs, sessions: Mutex::default() }),
+                registry: Arc::new(Registry { backend, programs, sessions: Mutex::default(), next_id: AtomicU64::new(1) }),
                 may_write: Arc::new(|| true),
             }
         }
@@ -135,27 +155,44 @@ pub mod locus {
             self.registry.sessions.lock().unwrap().iter().find(|h| h.id == id).map(|h| h.term.clone()).ok_or_else(|| LocusError::NotFound(id.to_owned()))
         }
 
+        fn screen_term(&self, id: &str) -> Result<Arc<dyn Terminal>, LocusError> {
+            let sessions = self.registry.sessions.lock().unwrap();
+            let held = sessions.iter().find(|h| h.id == id).ok_or_else(|| LocusError::NotFound(id.into()))?;
+            if !held.screen { return Err(LocusError::Failed("session has no screen".into())); }
+            Ok(held.term.clone())
+        }
+
         fn session(&self, id: &str) -> Result<Session, LocusError> {
             self.registry.sessions.lock().unwrap().iter().find(|h| h.id == id).map(describe).ok_or_else(|| LocusError::NotFound(id.to_owned()))
         }
 
         /// Start an agent in a new terminal in `cwd`; answers its session.
         /// The terminal is `cols` by `rows`, 120 by 40 unless said.
-        pub fn start(&self, kind: String, cwd: String, name: Option<String>, cols: Option<u16>, rows: Option<u16>) -> Result<Session, LocusError> {
+        pub async fn start(&self, kind: String, cwd: String, name: Option<String>, cols: Option<u16>, rows: Option<u16>) -> Result<Session, LocusError> {
+            // Both the Claude validator and the Codex socket rendezvous can take
+            // seconds. Keep existing event streams and PTYs live during startup.
+            let locus = self.clone();
+            tokio::task::spawn_blocking(move || locus.start_session(kind, cwd, name, cols, rows))
+                .await.map_err(|e| LocusError::Failed(e.to_string()))?
+        }
+
+        fn start_session(&self, kind: String, cwd: String, name: Option<String>, cols: Option<u16>, rows: Option<u16>) -> Result<Session, LocusError> {
             self.require_write()?;
             let size = size(cols.unwrap_or(DEFAULT_SIZE.cols), rows.unwrap_or(DEFAULT_SIZE.rows))?;
-            let argv = self.registry.programs.programs.get(&kind)
-                .ok_or_else(|| LocusError::Refused("program is not listed".into()))?.clone();
+            let program = self.registry.programs.programs.get(&kind)
+                .ok_or_else(|| LocusError::Refused("program is not listed".into()))?;
+            let (argv, agent, screen) = program.launch();
             let (folder, cwd) = self.registry.programs.folder(Path::new(&cwd))?;
             // Keep the directory open through spawn so a renamed directory or replaced
             // symlink cannot move the child elsewhere after the authorization check.
-            let spec = Spec { argv, cwd: programs::fd_path(&folder), env: self.registry.programs.env.clone(), size };
-            let term = self.registry.backend.start(spec).map_err(|e| LocusError::Failed(e.to_string()))?;
-            let mut sessions = self.registry.sessions.lock().unwrap();
-            let id = (sessions.len() + 1).to_string();
-            let held = Held { id, name, kind, cwd, started: now_ms(), term: Arc::from(term) };
+            let spec = Spec { argv: argv.to_vec(), cwd: programs::fd_path(&folder), env: self.registry.programs.env.clone(), size };
+            let id = self.registry.next_id.fetch_add(1, Ordering::Relaxed).to_string();
+            let log = EventLog::new(&id, agent.map_or("", Agent::name));
+            let (term, screen) = launch(self.registry.backend.as_ref(), spec, agent, screen, log.clone())
+                .map_err(|e| LocusError::Failed(e.to_string()))?;
+            let held = Held { id, name, kind, agent, screen, cwd, started: now_ms(), term: Arc::from(term), log };
             let session = describe(&held);
-            sessions.push(held);
+            self.registry.sessions.lock().unwrap().push(held);
             Ok(session)
         }
 
@@ -164,19 +201,27 @@ pub mod locus {
             self.registry.sessions.lock().unwrap().iter().map(describe).collect()
         }
 
+        /// Replay the session's structured items after the supplied offset, then follow live.
+        pub fn events(&self, id: String, after: Option<u64>) -> Result<impl Stream<Item = AgentItem>, LocusError> {
+            let log = self.registry.sessions.lock().unwrap().iter().find(|h| h.id == id)
+                .map(|h| h.log.clone()).ok_or(LocusError::NotFound(id))?;
+            log.read(after.unwrap_or(0))
+        }
+
         /// A session's screen as it is now; an ended session's last screen.
         pub fn screen(&self, id: String) -> Result<Snapshot, LocusError> {
-            Ok(screen(self.term(&id)?.snapshot()))
+            Ok(screen(self.screen_term(&id)?.snapshot()))
         }
 
         /// With no offset, draw the current screen and follow. With an offset,
         /// replay every subsequent output and resize, then follow the same log.
         pub fn watch(&self, id: String, after: Option<u64>) -> impl Stream<Item = Frame> {
-            let (first, events) = match self.term(&id) {
+            let (first, events) = match self.screen_term(&id) {
                 Ok(term) => {
                     let (snapshot, events) = term.watch(after);
                     (snapshot.map(|s| Frame::Screen(screen(s))), events)
                 }
+                Err(LocusError::Failed(reason)) => (Some(Frame::Failed(reason)), futures::stream::empty().boxed()),
                 Err(_) => (Some(Frame::Missing(id)), futures::stream::empty().boxed()),
             };
             futures::stream::iter(first).chain(events.map(|event| match event {
@@ -191,7 +236,7 @@ pub mod locus {
         pub fn write(&self, id: String, keys: Bytes) -> Result<u64, LocusError> {
             self.require_write()?;
             let count = keys.len() as u64;
-            self.term(&id)?.write(keys).map_err(|_| LocusError::Ended(id))?;
+            self.term(&id)?.write(keys).map_err(|e| write_error(&id, e))?;
             Ok(count)
         }
 
@@ -207,7 +252,7 @@ pub mod locus {
                 let chunk = chunk.map_err(|f| LocusError::Failed(f.message))?;
                 self.require_write()?;
                 sent += chunk.len() as u64;
-                term.write(chunk).map_err(|_| LocusError::Ended(id.clone()))?;
+                term.write(chunk).map_err(|e| write_error(&id, e))?;
             }
             Ok(sent)
         }
@@ -217,7 +262,7 @@ pub mod locus {
         pub fn resize(&self, id: String, cols: u16, rows: u16) -> Result<Session, LocusError> {
             self.require_write()?;
             let size = size(cols, rows)?;
-            self.term(&id)?.resize(size).map_err(|_| LocusError::Ended(id.clone()))?;
+            self.screen_term(&id)?.resize(size).map_err(|_| LocusError::Ended(id.clone()))?;
             self.session(&id)
         }
 
@@ -243,12 +288,50 @@ struct Held {
     cwd: String,
     started: u64,
     term: Arc<dyn Terminal>,
+    agent: Option<Agent>,
+    screen: bool,
+    log: Arc<EventLog>,
 }
 
 impl Locus {
     /// Mount the same sessions with writes checked against a live device policy.
     pub fn with_write_access(&self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         Self { registry: self.registry.clone(), may_write: Arc::new(check) }
+    }
+}
+
+fn launch(backend: &dyn Backend, mut spec: Spec, agent: Option<Agent>, screen: bool, log: Arc<EventLog>)
+    -> std::io::Result<(Box<dyn Terminal>, bool)>
+{
+    let guard: Box<dyn Send> = match agent {
+        Some(Agent::Claude) if screen => match claude::prepare(&mut spec, log.clone()) {
+            Ok(collector) => Box::new(collector),
+            Err(_) => return launch(backend, spec, agent, false, log),
+        },
+        Some(Agent::Claude) => {
+            let term = claude::headless(spec, log.clone())?;
+            term.on_exit(Box::new(move || log.close()));
+            return Ok((term, false));
+        }
+        Some(Agent::Codex) => Box::new(codex::prepare(&mut spec, log.clone())?),
+        None => {
+            log.close();
+            return Ok((backend.start(spec)?, true));
+        }
+    };
+    let term = backend.start(spec)?;
+    term.on_exit(Box::new(move || {
+        drop(guard);
+        log.close();
+    }));
+    Ok((term, true))
+}
+
+fn write_error(id: &str, error: std::io::Error) -> LocusError {
+    if error.kind() == std::io::ErrorKind::BrokenPipe {
+        LocusError::Ended(id.into())
+    } else {
+        LocusError::Failed(error.to_string())
     }
 }
 
@@ -291,6 +374,8 @@ fn describe(h: &Held) -> Session {
         id: h.id.clone(),
         name: h.name.clone(),
         kind: h.kind.clone(),
+        agent: h.agent.map(|a| a.name().to_owned()),
+        screen: h.screen,
         cwd: h.cwd.clone(),
         started: h.started,
         cols: size.cols,

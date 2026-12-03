@@ -501,6 +501,7 @@ name = "locus"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "httparse",
  "libc",
  "plexus",
  "plexus-proto",
@@ -509,6 +510,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tungstenite",
  "vt100",
 ]
 

@@ -13,9 +13,38 @@ use crate::locus::LocusError;
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Programs {
-    pub(crate) programs: BTreeMap<String, Vec<String>>,
+    pub(crate) programs: BTreeMap<String, Program>,
     folders: Vec<PathBuf>,
     pub(crate) env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Agent {
+    Claude,
+    Codex,
+}
+
+impl Agent {
+    pub(crate) fn name(self) -> &'static str {
+        match self { Self::Claude => "claude", Self::Codex => "codex" }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum Program {
+    Plain(Vec<String>),
+    Agent { argv: Vec<String>, agent: Agent, screen: Option<bool> },
+}
+
+impl Program {
+    pub(crate) fn launch(&self) -> (&[String], Option<Agent>, bool) {
+        match self {
+            Self::Plain(argv) => (argv, None, true),
+            Self::Agent { argv, agent, screen } => (argv, Some(*agent), screen.unwrap_or(true)),
+        }
+    }
 }
 
 pub(crate) fn fd_path(file: &File) -> PathBuf {
@@ -30,7 +59,11 @@ impl Programs {
             Err(e) => return Err(e),
         };
         let mut list: Self = serde_json::from_reader(file)?;
-        for (name, argv) in &list.programs {
+        for (name, program) in &list.programs {
+            let (argv, agent, screen) = program.launch();
+            if !screen && !matches!(agent, Some(Agent::Claude)) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "only Claude supports screen:false"));
+            }
             if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
                 || !argv.first().is_some_and(|exe| Path::new(exe).is_absolute() && Path::new(exe).is_file())
             {

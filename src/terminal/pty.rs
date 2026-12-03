@@ -47,6 +47,7 @@ struct State {
     writer: Option<std_mpsc::Sender<Vec<u8>>>,
     master: Option<Box<dyn MasterPty + Send>>,
     stopped: Vec<oneshot::Sender<Status>>,
+    on_exit: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 struct Shared {
@@ -180,6 +181,7 @@ impl Session {
                 writer: Some(typed),
                 master: Some(pair.master),
                 stopped: Vec::new(),
+                on_exit: Vec::new(),
             }),
         });
 
@@ -232,13 +234,13 @@ impl Session {
             };
             // What it wrote last is drawn before it is said to have ended.
             let _ = drain.recv_timeout(DRAIN);
-            let stopped = {
+            let (stopped, on_exit) = {
                 let mut state = waiting.lock();
                 state.status = status.clone();
                 state.log.changed.send_replace(());
                 state.writer = None;
                 state.master = None;
-                std::mem::take(&mut state.stopped)
+                (std::mem::take(&mut state.stopped), std::mem::take(&mut state.on_exit))
             };
             // Whatever it started and left behind in its group or session
             // goes with it.
@@ -247,6 +249,7 @@ impl Session {
                 std::thread::sleep(Duration::from_millis(200));
                 end_all(pid, libc::SIGKILL);
             }
+            for done in on_exit { done(); }
             for s in stopped {
                 let _ = s.send(status.clone());
             }
@@ -268,6 +271,16 @@ impl Terminal for Session {
 
     fn status(&self) -> Status {
         self.shared.lock().status.clone()
+    }
+
+    fn on_exit(&self, done: Box<dyn FnOnce() + Send>) {
+        let mut state = self.shared.lock();
+        if state.status == Status::Running {
+            state.on_exit.push(done);
+        } else {
+            drop(state);
+            done();
+        }
     }
 
     fn snapshot(&self) -> Snapshot {

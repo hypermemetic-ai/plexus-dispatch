@@ -384,3 +384,22 @@ async fn a_late_reader_can_resume_the_same_log_by_offset() {
     assert!(String::from_utf8(bytes(&all[..offset as usize])).unwrap().contains("received=history"));
     assert!(String::from_utf8(bytes(&suffix)).unwrap().contains("received=newer"));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn unmarked_program_has_no_structured_items_even_with_an_agent_name() {
+    let fixture = Fixture::new();
+    let conn = connect(fixture.locus.clone());
+    for name in ["claude", "codex"] {
+        let session = call(&conn, "start", json!({"kind":name,"cwd":fixture.dir()})).await;
+        let id = session["id"].as_str().unwrap();
+        let mut screen = Watch::open(&conn, id).await;
+        screen.shows("ready").await;
+        type_(&conn, id, "environment\r").await;
+        screen.shows("ARGS=").await;
+        assert!(!screen.text().contains("--plugin-dir") && !screen.text().contains("--remote"));
+        assert!(screen.text().contains("ENV=SHELL=/bin/sh|TERM=xterm-256color"));
+        let mut items = conn.stream("locus.events", json!({"id":id})).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(1), items.next()).await.unwrap().is_none());
+        call(&conn, "stop", json!({"id":id})).await;
+    }
+}

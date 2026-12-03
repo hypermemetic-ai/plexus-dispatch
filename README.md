@@ -19,6 +19,7 @@ recording are not carried over.
 | `sessions` | | every `session`, running or ended, oldest first |
 | `screen` | `id` | `snapshot`: the screen now (an ended session's last one) |
 | `watch` | `id`, `after?` | the screen now or events after an offset, then live output, resizes and exit |
+| `events` | `id`, `after?` | replay structured items after the offset and follow until the session ends |
 | `write` | `id`, `keys` (bytes) | number of bytes accepted |
 | `type` | `id`, and bytes streamed in (`Input<Bytes>`) | how many bytes went in, when the input ends |
 | `resize` | `id`, `cols`, `rows` | `session` |
@@ -26,7 +27,8 @@ recording are not carried over.
 
 - **session**: `id`, `name`, `kind`, `cwd`, `started` (ms since the epoch),
   `cols`, `rows`, `alive`, `exit-code` or `signal` once ended, `pid` (also
-  its process group and session).
+  its process group and session), optional structured `agent`, and `screen`
+  (whether the session has a PTY).
 - **snapshot**: `offset` (last output or resize drawn), `cols`, `rows`, `cursor-row`, `cursor-col` (zero-based),
   `cursor-hidden`, `alternate` (on the alternate screen), `title`, `ansi`
   (bytes: escape sequences that draw the screen, colours, attributes, input
@@ -56,7 +58,11 @@ arguments locally. For example, after substituting the installed paths:
 
 ```json
 {
-  "programs": {"claude": ["/opt/bin/claude"], "codex": ["/opt/bin/codex"]},
+  "programs": {
+    "claude": {"agent": "claude", "argv": ["/opt/bin/claude"]},
+    "codex": {"agent": "codex", "argv": ["/opt/bin/codex"]},
+    "claude-pipe": {"agent": "claude", "argv": ["/opt/bin/claude"], "screen": false}
+  },
   "folders": ["/home/person/project"],
   "env": {"TERM": "xterm-256color", "HOME": "/home/person", "PATH": "/usr/bin:/bin"}
 }
@@ -69,6 +75,44 @@ checked directory held open through spawn. Its initial environment is
 `SHELL=/bin/sh` plus the file's explicit values, including any override
 of `SHELL`. The integrated local relay supplies this same configuration
 through its own startup path.
+
+### Structured messages
+
+Each item has `session`, `offset` (starting at 1), `time` (Unix milliseconds),
+`agent`, `kind`, and `data` (native JSON). Save an offset after applying its
+item. Omitting `after` or supplying zero starts at the beginning. Each reader
+advances independently. A reader behind the 512 KiB per-session budget gets
+a `gap` at the last lost offset, followed by the retained suffix. Oversized
+items and collector failures also produce gaps. Ended sessions replay to EOF.
+The older array form still starts a plain terminal with an empty event stream.
+
+For Claude, locus makes a session UUID, copies the bundled mod into a temporary
+launch directory and checks that copy with the configured CLI's `plugin validate`
+under a temporary home. It passes the validated mod via `--plugin-dir`. Its HTTP receiver uses a
+private Unix socket and a per-launch bearer secret. The mod copies composer
+submissions, streamed response chunks, tool outcomes and turn boundaries. A
+response chunk of unfamiliar shape travels as `unknown`. A Claude engine chunk
+contains an opaque reference whose contents the mod cannot read. The mod takes
+selected fields from hooks that also receive model inputs. A missed heartbeat
+appears as a gap while the screen remains available.
+
+If validation fails or locus cannot prepare the mod, it starts Claude using newline-delimited
+`stream-json` on stdin and stdout. A machine whose Claude installation blocks
+mods can list a program with `"screen": false` to select this mode at launch.
+Once an interactive session is running, missing check-ins leave the person in
+that session. To switch, start the configured screenless program. It accepts
+each submitted line through `write` or `type` on the same process across turns.
+
+For Codex, the TUI joins a session-specific app-server on a Unix socket in a
+0700 directory. The observer retries until the thread has a persisted message.
+It catches up from thread history and follows live notifications. History holds
+item snapshots, so a late observer cannot reconstruct the original spacing or
+every earlier delta. Ambiguous overlap or an observer disconnect appears as a
+gap. Keyboard input and approval decisions stay in the TUI. In the 0.173.0
+schema, `requiredHumanApproval` allows pending requests to be replayed to a
+compatible client. Notification opt-outs apply only to notifications. Locus
+omits the approval capability and ignores every inbound request ID. Approval
+delivery to the TUI still depends on the experimental server's routing.
 
 ## Run it
 
