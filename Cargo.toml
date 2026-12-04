@@ -1,13 +1,20 @@
 [package]
-name = "locus"
+name = "plexus-locus"
 description = "A coding agent started in a virtual terminal on this machine, its screen watched and typed into over Plexus."
 edition = "2024"
 version = "0.1.0"
 license = "MIT"
 publish = false
 
+[lib]
+name = "locus"
+
+[[bin]]
+name = "locus"
+path = "src/main.rs"
+
 [dependencies]
-plexus = { path = "../plexus", features = ["tokio", "tls"] }
+plexus-rpc = { path = "../plexus", features = ["tokio", "tls"] }
 futures = "0.3"
 portable-pty = "0.9"
 vt100 = "0.15"
