@@ -7,7 +7,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
-plexus = { path = "../plexus", features = ["tokio", "tls"] }
+plexus = { package = "plexus-rpc", path = "../plexus", features = ["tokio", "tls"] }
 futures = "0.3"
 portable-pty = "0.9"
 vt100 = "0.15"
