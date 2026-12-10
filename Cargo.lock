@@ -503,8 +503,8 @@ dependencies = [
  "futures",
  "httparse",
  "libc",
- "plexus",
  "plexus-proto",
+ "plexus-rpc",
  "portable-pty",
  "serde",
  "serde_json",
@@ -621,36 +621,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
-name = "plexus"
-version = "0.0.0"
-dependencies = [
- "base64",
- "bytes",
- "futures",
- "plexus-macros",
- "plexus-proto",
- "rcgen",
- "rustls",
- "serde",
- "serde_json",
- "syn 2.0.119",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tungstenite",
- "zeroize",
-]
-
-[[package]]
 name = "plexus-gen"
 version = "0.0.0"
 dependencies = [
- "plexus-ir",
+ "plexus-ir-json",
  "serde_json",
 ]
 
 [[package]]
-name = "plexus-ir"
+name = "plexus-ir-json"
 version = "0.0.0"
 dependencies = [
  "serde",
@@ -664,7 +643,7 @@ version = "0.0.0"
 dependencies = [
  "heck",
  "plexus-gen",
- "plexus-ir",
+ "plexus-ir-json",
  "proc-macro2",
  "quote",
  "serde_json",
@@ -679,6 +658,26 @@ dependencies = [
  "bytestring",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "plexus-rpc"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "futures",
+ "plexus-macros",
+ "plexus-proto",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tungstenite",
+ "zeroize",
 ]
 
 [[package]]
