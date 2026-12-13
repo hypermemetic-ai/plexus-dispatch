@@ -8,6 +8,7 @@ mod codex;
 mod events;
 mod images;
 mod programs;
+mod saved;
 pub use programs::Programs;
 
 use std::path::Path;
@@ -179,6 +180,19 @@ pub mod locus {
 
         fn start_session(&self, kind: String, cwd: String, name: Option<String>, cols: Option<u16>, rows: Option<u16>) -> Result<Session, LocusError> {
             self.require_write()?;
+            // Only resume a handle loaded from this host's private catalog.
+            if let Some(id) = kind.strip_prefix("resume:") {
+                let saved = &self.registry.programs.saved;
+                let record = saved.lock().unwrap().remove(id).ok_or_else(|| LocusError::NotFound(id.into()))?;
+                let result = self.open_session(record.kind.clone(),record.cwd.clone(),None,cols,rows,Some(&record));
+                if result.is_err() { saved.lock().unwrap().insert(id.into(),record); }
+                return result;
+            }
+            self.open_session(kind,cwd,name,cols,rows,None)
+        }
+
+        fn open_session(&self, kind:String, cwd:String, name:Option<String>, cols:Option<u16>, rows:Option<u16>, resume:Option<&saved::Saved>) -> Result<Session,LocusError> {
+            self.require_write()?;
             let size = size(cols.unwrap_or(DEFAULT_SIZE.cols), rows.unwrap_or(DEFAULT_SIZE.rows))?;
             let program = self.registry.programs.programs.get(&kind)
                 .ok_or_else(|| LocusError::Refused("program is not listed".into()))?;
@@ -187,15 +201,28 @@ pub mod locus {
             // Keep the directory open through spawn so a renamed directory or replaced
             // symlink cannot move the child elsewhere after the authorization check.
             let spec = Spec { argv: argv.to_vec(), cwd: programs::fd_path(&folder), env: self.registry.programs.env.clone(), size };
-            let id = self.registry.next_id.fetch_add(1, Ordering::Relaxed).to_string();
+            let started = resume.map_or_else(now_ms, |s| s.started);
+            let persistent = self.registry.programs.directory.as_ref().filter(|_| {
+                matches!(agent, Some(Agent::Codex)) || (matches!(agent, Some(Agent::Claude)) && !screen)
+            });
+            let id = if let Some(s) = resume { s.id.clone() }
+                else if persistent.is_some() { claude::session_id().map_err(|e| LocusError::Failed(e.to_string()))? }
+                else { self.registry.next_id.fetch_add(1, Ordering::Relaxed).to_string() };
             let log = EventLog::new(&id, agent.map_or("", Agent::name));
+            if let Some(dir) = persistent {
+                let record = resume.cloned().unwrap_or_else(|| saved::Saved {
+                    id:id.clone(), started, kind:kind.clone(), cwd:cwd.clone(),
+                    agent:agent.unwrap().name().into(), native:String::new(),
+                });
+                let _ = log.checkpoint.set((dir.clone(),record));
+            }
             let (term, screen) = launch(self.registry.backend.as_ref(), spec, agent, screen, log.clone())
                 .map_err(|e| LocusError::Failed(e.to_string()))?;
             let images = Arc::new(images::Images::default());
             let ended = images.clone();
             let term: Arc<dyn Terminal> = Arc::from(term);
             term.on_exit(Box::new(move || ended.close()));
-            let held = Held { id, name, kind, agent, screen, cwd, started: now_ms(), term, log, images };
+            let held = Held { id, name, kind, agent, screen, cwd, started, term, log, images };
             let session = describe(&held);
             self.registry.sessions.lock().unwrap().push(held);
             Ok(session)
@@ -203,7 +230,10 @@ pub mod locus {
 
         /// Every session, running or ended, oldest first.
         pub fn sessions(&self) -> Vec<Session> {
-            self.registry.sessions.lock().unwrap().iter().map(describe).collect()
+            let mut sessions: Vec<_> = self.registry.sessions.lock().unwrap().iter().map(describe).collect();
+            sessions.extend(self.registry.programs.saved.lock().unwrap().values().map(saved::Saved::session));
+            sessions.sort_by_key(|s| s.started);
+            sessions
         }
 
         /// Replay the session's structured items after the supplied offset, then follow live.

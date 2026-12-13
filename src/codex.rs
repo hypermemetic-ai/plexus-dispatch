@@ -81,6 +81,7 @@ pub(crate) fn prepare(spec: &mut Spec, log: Arc<EventLog>) -> io::Result<Codex> 
         }
         thread::sleep(Duration::from_millis(10));
     }
+    let resume = log.resume_id().map(str::to_owned);
     let stopping = guard.stopping.clone();
     guard.reader = Some(
         thread::Builder::new()
@@ -88,6 +89,7 @@ pub(crate) fn prepare(spec: &mut Spec, log: Arc<EventLog>) -> io::Result<Codex> 
             .spawn(move || observe(&socket, stopping, log))?,
     );
     spec.argv.extend(["--remote".into(), address]);
+    if let Some(id) = resume { spec.argv.extend(["resume".into(),id]); }
     Ok(guard)
 }
 
@@ -235,6 +237,8 @@ impl Client {
             }
             thread::sleep(RETRY);
         };
+        if log.resume_id().is_some_and(|expected| expected != id) { return Err(invalid()); }
+        log.remember(&id);
         self.backfill(&thread, history, log)?;
         for event in std::mem::take(&mut self.pending) {
             history.notify(event, log, true);

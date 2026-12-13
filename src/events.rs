@@ -14,6 +14,7 @@ use crate::locus::{AgentItem, LocusError};
 const BYTE_LIMIT: usize = 512 * 1024;
 
 pub(crate) struct EventLog {
+    pub(crate) checkpoint: std::sync::OnceLock<(std::path::PathBuf,crate::saved::Saved)>,
     session: String,
     agent: String,
     state: Mutex<State>,
@@ -31,11 +32,24 @@ struct State {
 impl EventLog {
     pub(crate) fn new(session: &str, agent: &str) -> Arc<Self> {
         Arc::new(Self {
+            checkpoint: Default::default(),
             session: session.into(),
             agent: agent.into(),
             state: Mutex::default(),
             changed: watch::channel(()).0,
         })
+    }
+
+    pub(crate) fn resume_id(&self) -> Option<&str> {
+        self.checkpoint.get().map(|(_,s)| s.native.as_str()).filter(|id| !id.is_empty())
+    }
+
+    pub(crate) fn remember(&self, id:&str) {
+        if let Some((dir,s)) = self.checkpoint.get() {
+            if s.save(dir,id).is_err() {
+                self.push("gap", json!({"reason":"Could not save session for resume"}));
+            }
+        }
     }
 
     fn item(&self, offset: u64, kind: &str, data: Json) -> AgentItem {

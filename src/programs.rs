@@ -13,6 +13,11 @@ use crate::locus::LocusError;
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Programs {
+    remember_agents: bool,
+    #[serde(skip)]
+    pub(crate) directory: Option<PathBuf>,
+    #[serde(skip)]
+    pub(crate) saved: std::sync::Mutex<BTreeMap<String,crate::saved::Saved>>,
     pub(crate) programs: BTreeMap<String, Program>,
     folders: Vec<PathBuf>,
     pub(crate) env: BTreeMap<String, String>,
@@ -75,6 +80,11 @@ impl Programs {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "expected an absolute directory in launch list"));
             }
             *dir = dir.canonicalize()?;
+        }
+        if list.remember_agents {
+            let dir = path.with_file_name("agent-sessions");
+            list.saved = std::sync::Mutex::new(crate::saved::load(&list, dir.clone())?);
+            list.directory = Some(dir);
         }
         Ok(list)
     }

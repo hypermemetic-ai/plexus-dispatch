@@ -36,15 +36,19 @@ impl Drop for Running {
 }
 
 pub(crate) fn headless(spec: Spec, log: Arc<EventLog>) -> io::Result<Box<dyn Terminal>> {
-    let id = super::session_id()?;
+    let (flag,id) = match log.resume_id() {
+        Some(id) => ("--resume",id.to_owned()),
+        None => ("--session-id",super::session_id()?),
+    };
     let mut cmd = Command::new(&spec.argv[0]);
-    cmd.args(&spec.argv[1..]).args(["--session-id", &id, "--print", "--verbose",
+    cmd.args(&spec.argv[1..]).args([flag, &id, "--print", "--verbose",
         "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages"])
         .env_clear().envs(spec.env).current_dir(spec.cwd)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     // Every descendant of this session goes away with the session.
     unsafe { cmd.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }); }
     let mut running = Running(cmd.spawn()?);
+    log.remember(&id);
     let pid = running.0.id();
     let stdin = running.0.stdin.take().unwrap();
     let stdout = running.0.stdout.take().unwrap();
@@ -89,10 +93,10 @@ fn write_lines(mut stdin: impl Write, rx: mpsc::Receiver<Vec<u8>>, log: &EventLo
                         log.push("gap", json!({"dropped":1,"reason":"input line exceeds 1 MiB"}));
                     } else if !line.is_empty() {
                         let item = json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":String::from_utf8_lossy(&line)}]}});
-                        log.push("user", item.clone());
                         serde_json::to_writer(&mut stdin, &item)?;
                         stdin.write_all(b"\n")?;
                         stdin.flush()?;
+                        log.push("user", item);
                     }
                     line.clear();
                     overflow = false;

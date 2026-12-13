@@ -35,7 +35,7 @@ fn random<const N: usize>() -> io::Result<[u8; N]> {
     Ok(bytes)
 }
 
-fn session_id() -> io::Result<String> {
+pub(crate) fn session_id() -> io::Result<String> {
     let mut bytes = random::<16>()?;
     bytes[6] = (bytes[6] & 15) | 0x40;
     bytes[8] = (bytes[8] & 63) | 0x80;
