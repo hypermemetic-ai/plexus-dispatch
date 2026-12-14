@@ -497,24 +497,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
-name = "locus"
-version = "0.1.0"
-dependencies = [
- "futures",
- "httparse",
- "libc",
- "plexus-proto",
- "plexus-rpc",
- "portable-pty",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tungstenite",
- "vt100",
-]
-
-[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -635,6 +617,24 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "plexus-locus"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "httparse",
+ "libc",
+ "plexus-proto",
+ "plexus-rpc",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tungstenite",
+ "vt100",
 ]
 
 [[package]]
