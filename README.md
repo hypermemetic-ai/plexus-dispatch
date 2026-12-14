@@ -1,4 +1,6 @@
-# locus
+# Plexus Agent Terminal
+
+A locus controls services on a computer. This service manages Codex and Claude terminals. Existing clients continue to use the `locus.*` RPC routes.
 
 A coding agent (Claude Code or Codex) started in a virtual terminal on this
 machine, its screen watched and typed into by a caller over Plexus. One
@@ -86,7 +88,7 @@ a `gap` at the last lost offset, followed by the retained suffix. Oversized
 items and collector failures also produce gaps. Ended sessions replay to EOF.
 The older array form still starts a plain terminal with an empty event stream.
 
-For Claude, locus makes a session UUID, copies the bundled mod into a temporary
+For Claude, the agent terminal makes a session UUID, copies the bundled mod into a temporary
 launch directory and checks that copy with the configured CLI's `plugin validate`
 under a temporary home. It passes the validated mod via `--plugin-dir`. Its HTTP receiver uses a
 private Unix socket and a per-launch bearer secret. The mod copies composer
@@ -96,7 +98,7 @@ contains an opaque reference whose contents the mod cannot read. The mod takes
 selected fields from hooks that also receive model inputs. A missed heartbeat
 appears as a gap while the screen remains available.
 
-If validation fails or locus cannot prepare the mod, it starts Claude using newline-delimited
+If validation fails or the agent terminal cannot prepare the mod, it starts Claude using newline-delimited
 `stream-json` on stdin and stdout. A machine whose Claude installation blocks
 mods can list a program with `"screen": false` to select this mode at launch.
 Once an interactive session is running, missing check-ins leave the person in
@@ -110,7 +112,7 @@ item snapshots, so a late observer cannot reconstruct the original spacing or
 every earlier delta. Ambiguous overlap or an observer disconnect appears as a
 gap. Keyboard input and approval decisions stay in the TUI. In the 0.173.0
 schema, `requiredHumanApproval` allows pending requests to be replayed to a
-compatible client. Notification opt-outs apply only to notifications. Locus
+compatible client. Notification opt-outs apply only to notifications. The agent terminal
 omits the approval capability and ignores every inbound request ID. Approval
 delivery to the TUI still depends on the experimental server's routing.
 
@@ -124,9 +126,9 @@ and stdout, to the process that started it.
 
 ```sh
 cargo build
-target/debug/locus key ~/.plexus/keys/locus.key        # makes a key (0600) if absent; prints its principal
-target/debug/locus key ~/.plexus/keys/me.key           # the caller's
-LOCUS_CONFIG=/path/to/locus.json target/debug/locus --wss 127.0.0.1:4617 --key-file ~/.plexus/keys/locus.key --allow-key key:…me…
+target/debug/agent-terminal key ~/.plexus/keys/locus.key        # makes a key (0600) if absent; prints its principal
+target/debug/agent-terminal key ~/.plexus/keys/me.key           # the caller's
+AGENT_TERMINAL_CONFIG=/path/to/locus.json target/debug/agent-terminal --wss 127.0.0.1:4617 --key-file ~/.plexus/keys/locus.key --allow-key key:…me…
 ```
 
 With axon (`../axon`), pinned both ways:

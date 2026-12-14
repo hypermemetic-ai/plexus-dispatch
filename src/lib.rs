@@ -1,4 +1,4 @@
-//! Locus: a coding agent started in a virtual terminal on this machine, its
+//! Agent terminal: a coding agent started in a virtual terminal on this machine, its
 //! screen watched and typed into by a caller over Plexus.
 
 pub mod terminal;
@@ -437,3 +437,6 @@ fn describe(h: &Held) -> Session {
         pid: h.term.pid(),
     }
 }
+
+/// Public service name. The generated activation keeps its original wire identity.
+pub use locus::Locus as AgentTerminal;

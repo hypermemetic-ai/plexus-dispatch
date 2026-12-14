@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use locus::Programs;
-use locus::locus::Locus;
-use locus::terminal::pty::{Pty, in_session};
+use agent_terminal::Programs;
+use agent_terminal::locus::Locus;
+use agent_terminal::terminal::pty::{Pty, in_session};
 use plexus::{Connection, Serve, Server, pair};
 use serde_json::{Value, json};
 

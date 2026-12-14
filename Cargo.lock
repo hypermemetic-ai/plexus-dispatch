@@ -603,24 +603,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
-name = "plexus-gen"
-version = "0.0.0"
-dependencies = [
- "plexus-ir-json",
- "serde_json",
-]
-
-[[package]]
-name = "plexus-ir-json"
-version = "0.0.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "plexus-locus"
+name = "plexus-agent-terminal"
 version = "0.1.0"
 dependencies = [
  "futures",
@@ -635,6 +618,23 @@ dependencies = [
  "tokio",
  "tungstenite",
  "vt100",
+]
+
+[[package]]
+name = "plexus-gen"
+version = "0.0.0"
+dependencies = [
+ "plexus-ir-json",
+ "serde_json",
+]
+
+[[package]]
+name = "plexus-ir-json"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

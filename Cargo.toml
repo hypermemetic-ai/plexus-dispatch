@@ -1,5 +1,5 @@
 [package]
-name = "plexus-locus"
+name = "plexus-agent-terminal"
 description = "A coding agent started in a virtual terminal on this machine, its screen watched and typed into over Plexus."
 edition = "2024"
 version = "0.1.0"
@@ -7,10 +7,10 @@ license = "MIT"
 publish = false
 
 [lib]
-name = "locus"
+name = "agent_terminal"
 
 [[bin]]
-name = "locus"
+name = "agent-terminal"
 path = "src/main.rs"
 
 [dependencies]

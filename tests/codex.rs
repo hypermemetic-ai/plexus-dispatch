@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use futures::StreamExt;
-use locus::{Programs, locus::Locus, terminal::pty::Pty};
+use agent_terminal::{Programs, locus::Locus, terminal::pty::Pty};
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 

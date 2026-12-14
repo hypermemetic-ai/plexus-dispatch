@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
-use locus::locus::{AgentItem, Locus, Session};
-use locus::terminal::pty::Pty;
-use locus::Programs;
+use agent_terminal::locus::{AgentItem, Locus, Session};
+use agent_terminal::terminal::pty::Pty;
+use agent_terminal::Programs;
 use serde_json::{Value, json};
 
 struct Fixture {
