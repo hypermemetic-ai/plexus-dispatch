@@ -6,7 +6,19 @@
 //! (`vt100`), so "what is on the screen now" is answered without asking
 //! anything outside.
 
+#[cfg(unix)]
 pub mod pty;
+#[cfg(windows)]
+pub mod pty {
+    use super::*;
+    #[derive(Default)]
+    pub struct Pty;
+    impl Backend for Pty {
+        fn start(&self, _: Spec) -> io::Result<Box<dyn Terminal>> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "Native Windows terminal unavailable"))
+        }
+    }
+}
 mod queries;
 pub use queries::DisplayFilter;
 

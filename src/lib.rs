@@ -3,8 +3,8 @@
 
 pub mod terminal;
 
-mod claude;
-mod codex;
+#[cfg(unix)] mod claude;
+#[cfg(unix)] mod codex;
 mod events;
 mod images;
 mod programs;
@@ -206,7 +206,7 @@ pub mod locus {
                 matches!(agent, Some(Agent::Codex)) || (matches!(agent, Some(Agent::Claude)) && !screen)
             });
             let id = if let Some(s) = resume { s.id.clone() }
-                else if persistent.is_some() { claude::session_id().map_err(|e| LocusError::Failed(e.to_string()))? }
+                else if persistent.is_some() { session_id().map_err(|e| LocusError::Failed(e.to_string()))? }
                 else { self.registry.next_id.fetch_add(1, Ordering::Relaxed).to_string() };
             let log = EventLog::new(&id, agent.map_or("", Agent::name));
             if let Some(dir) = persistent {
@@ -351,6 +351,23 @@ impl Locus {
     }
 }
 
+#[cfg(unix)] use claude::session_id;
+
+#[cfg(windows)]
+fn session_id() -> std::io::Result<String> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported,"Agent resume is unavailable on Windows"))
+}
+
+#[cfg(windows)]
+fn launch(backend: &dyn Backend, spec: Spec, agent: Option<Agent>, _: bool, log: Arc<EventLog>)
+    -> std::io::Result<(Box<dyn Terminal>, bool)>
+{
+    if agent.is_some() { return Err(std::io::Error::new(std::io::ErrorKind::Unsupported,"Structured agent sessions require Unix")); }
+    log.close();
+    Ok((backend.start(spec)?,true))
+}
+
+#[cfg(unix)]
 fn launch(backend: &dyn Backend, mut spec: Spec, agent: Option<Agent>, screen: bool, log: Arc<EventLog>)
     -> std::io::Result<(Box<dyn Terminal>, bool)>
 {

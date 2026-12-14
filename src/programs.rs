@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)] use std::os::fd::AsRawFd;
+#[cfg(unix)] use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -52,7 +52,14 @@ impl Program {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn fd_path(file: &Path) -> PathBuf { file.to_owned() }
+
+#[cfg(unix)]
 pub(crate) fn fd_path(file: &File) -> PathBuf {
+    #[cfg(target_os="macos")]
+    return PathBuf::from(format!("/dev/fd/{}",file.as_raw_fd()));
+    #[cfg(not(target_os="macos"))]
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
@@ -89,12 +96,28 @@ impl Programs {
         Ok(list)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn folder(&self, dir: &Path) -> Result<(PathBuf,String),LocusError> {
+        // Windows has no descriptor-relative working directory for CreateProcess.
+        // Restrict this build to desktop access until terminal launches can pin one.
+        Err(LocusError::Refused(format!("Native Windows terminal unavailable for {}",dir.display())))
+    }
+
+    #[cfg(unix)]
     pub(crate) fn folder(&self, dir: &Path) -> Result<(File, String), LocusError> {
         let invalid = || LocusError::NoDirectory(dir.display().to_string());
         if !dir.is_absolute() {
             return Err(invalid());
         }
         let opened = File::options().read(true).custom_flags(libc::O_DIRECTORY).open(dir).map_err(|_| invalid())?;
+        #[cfg(target_os="macos")]
+        let actual = {
+            use std::os::unix::ffi::OsStrExt;
+            let mut path = [0u8; libc::PATH_MAX as usize];
+            if unsafe { libc::fcntl(opened.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } < 0 {return Err(invalid())}
+            PathBuf::from(std::ffi::OsStr::from_bytes(path.split(|b| *b==0).next().unwrap()))
+        };
+        #[cfg(not(target_os="macos"))]
         let actual = std::fs::read_link(fd_path(&opened)).map_err(|_| invalid())?;
         if !self.folders.contains(&actual) {
             return Err(LocusError::Refused("folder is not listed".into()));

@@ -1,6 +1,6 @@
 //! Opt-in, host-owned resume handles. No terminal input or tool outputs are stored here.
 use crate::{Programs, locus::Session};
-use std::{collections::BTreeMap, fs, io, os::unix::fs::DirBuilderExt, path::PathBuf};
+use std::{collections::BTreeMap, fs, io, path::PathBuf};
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Saved {
@@ -57,8 +57,9 @@ impl Saved {
 }
 
 pub(crate) fn load(programs: &Programs, dir: PathBuf) -> io::Result<BTreeMap<String, Saved>> {
-    fs::DirBuilder::new()
-        .mode(0o700)
+    let mut dirs=fs::DirBuilder::new();
+    #[cfg(unix)] std::os::unix::fs::DirBuilderExt::mode(&mut dirs,0o700);
+    dirs
         .recursive(true)
         .create(&dir)?;
     let mut records = BTreeMap::new();

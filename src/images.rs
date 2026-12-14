@@ -1,7 +1,7 @@
 //! Images a watcher hands a session, kept as files its program can read.
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)] use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Mutex;
 
 use crate::locus::LocusError;
@@ -50,7 +50,9 @@ impl Images {
             return Err(LocusError::Refused("session holds 100 MB of images".into()));
         }
         let path = dir.path().join(format!("image-{}.{kind}", *count + 1));
-        let written = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)
+        let mut opts=OpenOptions::new();
+        #[cfg(unix)] opts.mode(0o600);
+        let written = opts.write(true).create_new(true).open(&path)
             .and_then(|mut file| file.write_all(image));
         *count += 1;
         if let Err(e) = written {
