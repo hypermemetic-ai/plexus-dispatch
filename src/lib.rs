@@ -6,6 +6,7 @@ pub mod terminal;
 mod claude;
 mod codex;
 mod events;
+mod messages;
 mod images;
 mod programs;
 mod saved;
@@ -71,6 +72,24 @@ pub mod locus {
         pub agent: String,
         pub kind: String,
         pub data: Json,
+    }
+
+    /// A page contains complete rows. Live updates may append to a row by id.
+    pub struct ChatMessage {
+        pub id: u64,
+        pub offset: u64,
+        pub time: u64,
+        pub kind: String,
+        pub title: Option<String>,
+        pub text: String,
+        pub append: bool,
+    }
+
+    pub struct MessagePage {
+        pub messages: Vec<ChatMessage>,
+        pub previous: Option<u64>,
+        pub cursor: u64,
+        pub truncated: bool,
     }
 
     /// The screen as it is now: enough for a renderer that starts empty to
@@ -241,6 +260,22 @@ pub mod locus {
             let log = self.registry.sessions.lock().unwrap().iter().find(|h| h.id == id)
                 .map(|h| h.log.clone()).ok_or(LocusError::NotFound(id))?;
             log.read(after.unwrap_or(0))
+        }
+
+        fn chat_log(&self, id: String, started: u64) -> Result<Arc<EventLog>, LocusError> {
+            self.registry.sessions.lock().unwrap().iter()
+                .find(|h| h.id == id && h.started == started)
+                .map(|h| h.log.clone()).ok_or(LocusError::NotFound(id))
+        }
+
+        /// Return recent rows in chronological order, strictly before a row id.
+        pub fn messages(&self, id: String, started: u64, before: Option<u64>, limit: u32) -> Result<MessagePage, LocusError> {
+            Ok(self.chat_log(id, started)?.page(before, limit))
+        }
+
+        /// Follow the page cursor exclusively. A gap indicates unavailable history.
+        pub fn message_updates(&self, id: String, started: u64, after: u64) -> Result<impl Stream<Item = ChatMessage>, LocusError> {
+            self.chat_log(id, started)?.updates(after)
         }
 
         /// A session's screen as it is now; an ended session's last screen.

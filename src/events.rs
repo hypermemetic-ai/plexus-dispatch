@@ -9,12 +9,12 @@ use plexus::Json;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::locus::{AgentItem, LocusError};
+use crate::locus::{AgentItem, ChatMessage, LocusError, MessagePage};
 
 const BYTE_LIMIT: usize = 512 * 1024;
 
 pub(crate) struct EventLog {
-    pub(crate) checkpoint: std::sync::OnceLock<(std::path::PathBuf,crate::saved::Saved)>,
+    pub(crate) checkpoint: std::sync::OnceLock<(std::path::PathBuf, crate::saved::Saved)>,
     session: String,
     agent: String,
     state: Mutex<State>,
@@ -23,7 +23,8 @@ pub(crate) struct EventLog {
 
 #[derive(Default)]
 struct State {
-    records: VecDeque<(usize, Arc<AgentItem>)>,
+    records: VecDeque<(usize, Arc<AgentItem>, Option<Arc<ChatMessage>>)>,
+    history: crate::messages::History,
     bytes: usize,
     last: u64,
     closed: bool,
@@ -41,12 +42,15 @@ impl EventLog {
     }
 
     pub(crate) fn resume_id(&self) -> Option<&str> {
-        self.checkpoint.get().map(|(_,s)| s.native.as_str()).filter(|id| !id.is_empty())
+        self.checkpoint
+            .get()
+            .map(|(_, s)| s.native.as_str())
+            .filter(|id| !id.is_empty())
     }
 
-    pub(crate) fn remember(&self, id:&str) {
-        if let Some((dir,s)) = self.checkpoint.get() {
-            if s.save(dir,id).is_err() {
+    pub(crate) fn remember(&self, id: &str) {
+        if let Some((dir, s)) = self.checkpoint.get() {
+            if s.save(dir, id).is_err() {
                 self.push("gap", json!({"reason":"Could not save session for resume"}));
             }
         }
@@ -84,10 +88,11 @@ impl EventLog {
         state.last += 1;
         let item = Arc::new(self.item(state.last, kind, Json(payload)));
         while state.bytes + size > BYTE_LIMIT {
-            let (old, _) = state.records.pop_front().unwrap();
+            let (old, _, _) = state.records.pop_front().unwrap();
             state.bytes -= old;
         }
-        state.records.push_back((size, item));
+        let update = state.history.push(&item, &data);
+        state.records.push_back((size, item, update.map(Arc::new)));
         state.bytes += size;
         self.changed.send_replace(());
     }
@@ -101,6 +106,31 @@ impl EventLog {
         self: Arc<Self>,
         after: u64,
     ) -> Result<BoxStream<'static, AgentItem>, LocusError> {
+        Ok(self
+            .entries(after)?
+            .map(|(item, _)| (*item).clone())
+            .boxed())
+    }
+
+    pub(crate) fn page(&self, before: Option<u64>, limit: u32) -> MessagePage {
+        let state = self.state.lock().unwrap();
+        state.history.page(before, limit, state.last)
+    }
+
+    pub(crate) fn updates(
+        self: Arc<Self>,
+        after: u64,
+    ) -> Result<BoxStream<'static, ChatMessage>, LocusError> {
+        Ok(self
+            .entries(after)?
+            .filter_map(|(_, update)| async move { update.map(|row| (*row).clone()) })
+            .boxed())
+    }
+
+    fn entries(
+        self: Arc<Self>,
+        after: u64,
+    ) -> Result<BoxStream<'static, (Arc<AgentItem>, Option<Arc<ChatMessage>>)>, LocusError> {
         let changed = self.changed.subscribe();
         if after > self.state.lock().unwrap().last {
             return Err(LocusError::Failed(
@@ -118,14 +148,18 @@ impl EventLog {
                         let first = state.last - state.records.len() as u64 + 1;
                         if after + 1 < first {
                             let gap = json!({"from":after + 1, "to":first - 1, "dropped":first - 1 - after});
-                            Some(Arc::new(log.item(first - 1, "gap", Json(gap.to_string()))))
+                            let item = Arc::new(log.item(first - 1, "gap", Json(gap.to_string())));
+                            let row = crate::messages::gap(&item);
+                            Some((item, Some(Arc::new(row))))
                         } else {
-                            Some(state.records[(after + 1 - first) as usize].1.clone())
+                            let (_, item, update) = &state.records[(after + 1 - first) as usize];
+                            Some((item.clone(), update.clone()))
                         }
                     }
                 };
                 if let Some(item) = item {
-                    return Some(((*item).clone(), (log, item.offset, changed)));
+                    let cursor = item.0.offset;
+                    return Some((item, (log, cursor, changed)));
                 }
                 changed.changed().await.ok()?;
             }
@@ -197,7 +231,7 @@ mod tests {
             let wire_bytes: usize = state
                 .records
                 .iter()
-                .map(|(_, i)| serde_json::to_vec(&**i).unwrap().len())
+                .map(|(_, i, _)| serde_json::to_vec(&**i).unwrap().len())
                 .sum();
             assert!(wire_bytes <= state.bytes && state.bytes <= BYTE_LIMIT);
         }
@@ -231,5 +265,88 @@ mod tests {
         assert_eq!((first.kind.as_str(), first.offset), ("gap", 1));
         assert_eq!(serde_json::to_value(first).unwrap()["data"]["dropped"], 1);
         assert_eq!(reader.next().await.unwrap().offset, 2);
+    }
+}
+
+#[cfg(test)]
+mod chat_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn page_and_update_have_a_single_boundary() {
+        let log = EventLog::new("a", "codex");
+        log.push("text", json!({"params":{"itemId":"x","delta":"Hel"}}));
+        log.push(
+            "thinking",
+            json!({"method":"item/reasoning/textDelta","params":{"itemId":"x","delta":"private"}}),
+        );
+        let page = log.page(None, 30);
+        assert_eq!(page.messages.len(), 1);
+        let first = &page.messages[0];
+        assert_eq!(first.text, "Hel");
+        assert!(!first.append);
+        log.push("text", json!({"params":{"itemId":"x","delta":"lo"}}));
+        let update = log
+            .clone()
+            .updates(page.cursor)
+            .unwrap()
+            .next()
+            .await
+            .unwrap();
+        assert_eq!(update.id, first.id);
+        assert!(update.append);
+        assert_eq!(update.text, "lo");
+        log.push(
+            "text",
+            json!({"params":{"item":{"id":"x","text":"Hello!"}}}),
+        );
+        log.close();
+        let rest: Vec<_> = log.clone().updates(update.offset).unwrap().collect().await;
+        assert_eq!(rest.len(), 1);
+        assert!(!rest[0].append);
+        let page = log.page(None, 30);
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].text, "Hello!");
+        assert!(log.updates(page.cursor).unwrap().next().await.is_none());
+    }
+
+    #[test]
+    fn bounded_pages_survive_raw_eviction_and_report_history_loss() {
+        let log = EventLog::new("a", "claude");
+        for i in 1..=100_000 {
+            log.push(
+                "user",
+                json!({"message":{"content":[{"text":i.to_string()}]}}),
+            );
+        }
+        let recent = log.page(None, 1000);
+        assert_eq!(recent.messages.len(), 30);
+        assert_eq!(recent.messages[0].text, "99971");
+        let mut before = recent.previous;
+        let mut next = 99971;
+        while before.is_some() {
+            let older = log.page(before, 30);
+            for m in older.messages.iter().rev() {
+                next -= 1;
+                assert_eq!(m.id, next);
+            }
+            before = older.previous;
+            assert_eq!(older.truncated, before.is_none());
+        }
+        assert!(next > 1 && next < 98000);
+    }
+
+    #[test]
+    fn claude_blocks_join_within_a_message_only() {
+        let log = EventLog::new("a", "claude");
+        for _ in 0..2 {
+            log.push("engine", json!({"event":{"type":"message_start"}}));
+            for text in ["one", "two"] {
+                log.push("text", json!({"event":{"index":0,"delta":{"text":text}}}));
+            }
+        }
+        let rows = log.page(None, 30).messages;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.text == "onetwo"));
     }
 }
