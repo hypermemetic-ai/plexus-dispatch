@@ -19,7 +19,7 @@ pub struct Programs {
     #[serde(skip)]
     pub(crate) saved: std::sync::Mutex<BTreeMap<String,crate::saved::Saved>>,
     pub(crate) programs: BTreeMap<String, Program>,
-    folders: Vec<PathBuf>,
+    pub(crate) folders: Vec<PathBuf>,
     pub(crate) env: BTreeMap<String, String>,
 }
 

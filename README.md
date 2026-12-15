@@ -78,6 +78,14 @@ checked directory held open through spawn. Its initial environment is
 of `SHELL`. The integrated local relay supplies this same configuration
 through its own startup path.
 
+### Launch choices
+
+`Locus::launch_choices()` supplies project folders and structured program
+names with their agent kind to an authorized picker. It omits program
+arguments, environment values, generic commands and session history.
+Callers must check read and write access before returning these choices.
+Starting a program still checks its configured name and directory.
+
 ### Structured messages
 
 Each item has `session`, `offset` (starting at 1), `time` (Unix milliseconds),
