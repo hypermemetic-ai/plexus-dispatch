@@ -403,3 +403,26 @@ async fn unmarked_program_has_no_structured_items_even_with_an_agent_name() {
         call(&conn, "stop", json!({"id":id})).await;
     }
 }
+
+#[test]
+fn launch_choices_exclude_plain_programs_credentials_and_arguments() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.json");
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::write(
+        &path,
+        json!({
+            "programs":{
+                "shell":["/bin/sh","private argument"],
+                "studio":{"agent":"claude","argv":["/bin/sh","private argument"]}
+            },
+            "env":{"API_TOKEN":"private value"},
+            "folders":[&root]
+        }).to_string()
+    ).unwrap();
+    let locus = Locus::new(Box::new(Pty), Programs::load(&path).unwrap());
+    assert_eq!(
+        json!(locus.launch_choices()),
+        json!({"folders":[root],"agents":{"studio":"claude"}})
+    );
+}

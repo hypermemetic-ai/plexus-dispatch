@@ -344,7 +344,26 @@ struct Held {
     images: Arc<images::Images>,
 }
 
+#[derive(Default, serde::Serialize)]
+pub struct LaunchChoices {
+    pub folders: Vec<String>,
+    pub agents: std::collections::BTreeMap<String, String>,
+}
+
 impl Locus {
+    /// A private launch picker only needs configured roots and structured
+    /// agent identifiers. Never send arguments, environment or saved sessions.
+    /// The start call still checks the requested program and opened directory.
+    pub fn launch_choices(&self) -> LaunchChoices {
+        let programs = &self.registry.programs;
+        LaunchChoices {
+            folders: programs.folders.iter().filter_map(|p| p.to_str().map(str::to_owned)).collect(),
+            agents: programs.programs.iter().filter_map(|(name, p)| {
+                Some((name.clone(), p.launch().1?.name().to_owned()))
+            }).collect(),
+        }
+    }
+
     /// Mount the same sessions with writes checked against a live device policy.
     pub fn with_write_access(&self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         Self { registry: self.registry.clone(), may_write: Arc::new(check) }
