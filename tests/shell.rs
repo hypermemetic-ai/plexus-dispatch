@@ -143,7 +143,7 @@ async fn standalone_loads_only_the_dispatch_launch_list() {
         let (conn, driver) = Connection::new(channel, Some(Dispatch::HASH));
         tokio::spawn(driver);
         let client = Dispatch::client(conn);
-        let result = client.start("claude".into(), fixture.dir().into(), None, None, None).await;
+        let result = client.start("claude".into(), fixture.dir().into(), None, None, None, None).await;
         if setting == "PLEXUS_DISPATCH_CONFIG" {
             let session = result.unwrap();
             assert!(session.alive);

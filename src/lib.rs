@@ -7,6 +7,7 @@ pub mod terminal;
 #[cfg(unix)] mod codex;
 mod events;
 mod images;
+mod options;
 mod programs;
 mod saved;
 pub use dispatch::{Dispatch, DispatchError};
@@ -41,12 +42,43 @@ pub mod dispatch {
     use futures::{Stream, StreamExt};
     use plexus::{Bytes, Input, Json};
 
+    /// Omitted values keep the program's defaults. The host validates each
+    /// choice at launch, even when resuming a session with saved settings.
+    pub struct LaunchOptions {
+        pub model: Option<String>,
+        pub effort: Option<String>,
+        pub mode: Option<String>,
+    }
+
+    pub struct ModelChoice {
+        pub id: String,
+        pub label: String,
+        pub efforts: Vec<String>,
+    }
+
+    pub struct CommandChoice {
+        /// Invocation including the leading slash or dollar sign.
+        pub name: String,
+        pub description: String,
+        pub kind: String,
+    }
+
+    /// Public choices for one installed program and one approved folder.
+    /// The top-level effort list applies to the program's default model.
+    pub struct ChatCatalog {
+        pub models: Vec<ModelChoice>,
+        pub efforts: Vec<String>,
+        pub modes: Vec<String>,
+        pub commands: Vec<CommandChoice>,
+    }
+
     /// A session: one agent in one terminal.
     pub struct Session {
         pub id: String,
         pub name: Option<String>,
         pub kind: String,
         pub agent: Option<String>,
+        pub options: Option<LaunchOptions>,
         pub screen: bool,
         /// The directory it was started in.
         pub cwd: String,
@@ -90,6 +122,11 @@ pub mod dispatch {
         pub total_tokens: u64,
         pub tool_uses: u64,
         pub duration_ms: u64,
+    }
+
+    pub struct PlanStep {
+        pub step: String,
+        pub status: String,
     }
 
     /// The public agent stream. A message replaces the text deltas for its
@@ -156,7 +193,22 @@ pub mod dispatch {
         },
         #[wire("run.ended")]
         RunEnded { run: String, reason: String, exit_code: Option<i32>, signal: Option<String> },
-        /// A named provider extension carrying only its public data.
+        /// Latest complete patch for this turn, replacing the last one.
+        #[wire("codex.diff")]
+        CodexDiff { diff: String },
+        #[wire("codex.plan")]
+        CodexPlan { explanation: Option<String>, steps: Vec<PlanStep> },
+        #[wire("codex.goal")]
+        CodexGoal { objective: Option<String>, status: String },
+        #[wire("claude.status")]
+        ClaudeStatus { status: String, permission_mode: Option<String> },
+        /// Resets are Unix timestamps in seconds.
+        #[wire("claude.rate_limit")]
+        ClaudeRateLimit { status: String, resets_at: Option<u64>, limit_type: Option<String> },
+        #[wire("claude.compact")]
+        ClaudeCompact { trigger: String, pre_tokens: Option<u64> },
+        /// A named extension without a dedicated variant. Only public data
+        /// belongs here, including for an event from a newer provider release.
         Native { name: String, data: Json },
         /// A loss notice, including the unavailable range when known.
         Gap { reason: String, from: Option<u64>, to: Option<u64>, dropped: Option<u64> },
@@ -257,36 +309,54 @@ pub mod dispatch {
             self.registry.sessions.lock().unwrap().iter().find(|h| h.id == id).map(describe).ok_or_else(|| DispatchError::NotFound(id.to_owned()))
         }
 
+        /// Fetch launch choices and public commands. Only writers can discover
+        /// project skills. No process is started and no prompt is transmitted.
+        pub async fn catalog(&self, kind: String, cwd: String) -> Result<ChatCatalog, DispatchError> {
+            self.require_write()?;
+            let registry = self.registry.clone();
+            let catalog = tokio::task::spawn_blocking(move || registry.programs.catalog(&kind, Path::new(&cwd)))
+                .await.map_err(|e| DispatchError::Failed(e.to_string()))??;
+            self.require_write()?;
+            Ok(catalog)
+        }
+
         /// Start an agent in a new terminal in `cwd`; answers its session.
         /// The terminal is `cols` by `rows`, 120 by 40 unless said.
-        pub async fn start(&self, kind: String, cwd: String, name: Option<String>, cols: Option<u16>, rows: Option<u16>) -> Result<Session, DispatchError> {
+        pub async fn start(&self, kind: String, cwd: String, name: Option<String>, cols: Option<u16>, rows: Option<u16>, options: Option<LaunchOptions>) -> Result<Session, DispatchError> {
             // Both the Claude validator and the Codex socket rendezvous can take
             // seconds. Keep existing event streams and PTYs live during startup.
             let dispatch = self.clone();
-            tokio::task::spawn_blocking(move || dispatch.start_session(kind, cwd, name, cols, rows))
+            tokio::task::spawn_blocking(move || dispatch.start_session(kind, cwd, name, cols, rows, options))
                 .await.map_err(|e| DispatchError::Failed(e.to_string()))?
         }
 
-        fn start_session(&self, kind: String, cwd: String, name: Option<String>, cols: Option<u16>, rows: Option<u16>) -> Result<Session, DispatchError> {
+        fn start_session(&self, kind: String, cwd: String, name: Option<String>, cols: Option<u16>, rows: Option<u16>, options: Option<LaunchOptions>) -> Result<Session, DispatchError> {
             self.require_write()?;
+            let size = size(cols.unwrap_or(DEFAULT_SIZE.cols), rows.unwrap_or(DEFAULT_SIZE.rows))?;
             // Only resume a handle loaded from this host's private catalog.
             if let Some(id) = kind.strip_prefix("resume:") {
+                if options.is_some() {
+                    return Err(DispatchError::Refused("resume uses saved launch options".into()));
+                }
                 let saved = &self.registry.programs.saved;
                 let record = saved.lock().unwrap().remove(id).ok_or_else(|| DispatchError::NotFound(id.into()))?;
-                let result = self.open_session(record.kind.clone(),record.cwd.clone(),None,cols,rows,Some(&record));
+                let result = self.open_session(record.kind.clone(), record.cwd.clone(), None, size, record.options.clone(), Some(&record));
                 if result.is_err() { saved.lock().unwrap().insert(id.into(),record); }
                 return result;
             }
-            self.open_session(kind,cwd,name,cols,rows,None)
+            self.open_session(kind, cwd, name, size, options, None)
         }
 
-        fn open_session(&self, kind:String, cwd:String, name:Option<String>, cols:Option<u16>, rows:Option<u16>, resume:Option<&saved::Saved>) -> Result<Session,DispatchError> {
+        fn open_session(&self, kind: String, cwd: String, name: Option<String>, size: Size, options: Option<LaunchOptions>, resume: Option<&saved::Saved>) -> Result<Session, DispatchError> {
             self.require_write()?;
-            let size = size(cols.unwrap_or(DEFAULT_SIZE.cols), rows.unwrap_or(DEFAULT_SIZE.rows))?;
             let program = self.registry.programs.programs.get(&kind)
                 .ok_or_else(|| DispatchError::Refused("program is not listed".into()))?;
             let (argv, agent, screen) = program.launch();
             let (folder, cwd) = self.registry.programs.folder(Path::new(&cwd))?;
+            let extra = match &options {
+                Some(selection) => self.registry.programs.launch_args(&kind, selection)?,
+                None => Vec::new(),
+            };
             // Keep the directory open through spawn so a renamed directory or replaced
             // symlink cannot move the child elsewhere after the authorization check.
             let spec = Spec { argv: argv.to_vec(), cwd: programs::fd_path(&folder), env: self.registry.programs.env.clone(), size };
@@ -301,17 +371,33 @@ pub mod dispatch {
             if let Some(dir) = persistent {
                 let record = resume.cloned().unwrap_or_else(|| saved::Saved {
                     id:id.clone(), started, kind:kind.clone(), cwd:cwd.clone(),
-                    agent:agent.unwrap().name().into(), native:String::new(),
+                    agent:agent.unwrap().name().into(), native:String::new(), options:options.clone(),
                 });
                 let _ = log.checkpoint.set((dir.clone(),record));
             }
-            let (term, screen) = launch(self.registry.backend.as_ref(), spec, agent, screen, log.clone())
+            if agent.is_some() {
+                log.start_session(
+                    options.as_ref().and_then(|o| o.model.clone()),
+                    options.as_ref().and_then(|o| o.mode.clone()),
+                );
+            }
+            self.require_write()?;
+            let (term, screen, observer) = launch(self.registry.backend.as_ref(), spec, agent, screen, log.clone(), extra)
                 .map_err(|e| DispatchError::Failed(e.to_string()))?;
             let images = Arc::new(images::Images::default());
             let ended = images.clone();
             let term: Arc<dyn Terminal> = Arc::from(term);
-            term.on_exit(Box::new(move || ended.close()));
-            let held = Held { id, name, kind, agent, screen, cwd, started, term, log, images };
+            let weak = Arc::downgrade(&term);
+            let events = log.clone();
+            term.on_exit(Box::new(move || {
+                drop(observer);
+                ended.close();
+                if agent.is_some() {
+                    let status = weak.upgrade().map_or(Status::Ended { code: None, signal: None }, |t| t.status());
+                    events.end_run(status);
+                }
+            }));
+            let held = Held { id, name, kind, agent, options, screen, cwd, started, term, log, images };
             let session = describe(&held);
             self.registry.sessions.lock().unwrap().push(held);
             Ok(session)
@@ -428,6 +514,7 @@ struct Held {
     started: u64,
     term: Arc<dyn Terminal>,
     agent: Option<Agent>,
+    options: Option<dispatch::LaunchOptions>,
     screen: bool,
     log: Arc<EventLog>,
     images: Arc<images::Images>,
@@ -466,41 +553,41 @@ fn session_id() -> std::io::Result<String> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported,"Agent resume is unavailable on Windows"))
 }
 
+type Launched = (Box<dyn Terminal>, bool, Option<Box<dyn Send>>);
+
 #[cfg(windows)]
-fn launch(backend: &dyn Backend, spec: Spec, agent: Option<Agent>, _: bool, log: Arc<EventLog>)
-    -> std::io::Result<(Box<dyn Terminal>, bool)>
+fn launch(backend: &dyn Backend, spec: Spec, agent: Option<Agent>, _: bool, log: Arc<EventLog>, _: Vec<String>)
+    -> std::io::Result<Launched>
 {
     if agent.is_some() { return Err(std::io::Error::new(std::io::ErrorKind::Unsupported,"Structured agent sessions require Unix")); }
     log.close();
-    Ok((backend.start(spec)?,true))
+    Ok((backend.start(spec)?, true, None))
 }
 
 #[cfg(unix)]
-fn launch(backend: &dyn Backend, mut spec: Spec, agent: Option<Agent>, screen: bool, log: Arc<EventLog>)
-    -> std::io::Result<(Box<dyn Terminal>, bool)>
+fn launch(backend: &dyn Backend, mut spec: Spec, agent: Option<Agent>, screen: bool, log: Arc<EventLog>, extra: Vec<String>)
+    -> std::io::Result<Launched>
 {
+    // These flags belong to the interactive client. Keep them out of Claude's
+    // plugin validator and Codex's app-server, ahead of any resume subcommand.
+    let insert_at = spec.argv.len();
     let guard: Box<dyn Send> = match agent {
         Some(Agent::Claude) if screen => match claude::prepare(&mut spec, log.clone()) {
             Ok(collector) => Box::new(collector),
-            Err(_) => return launch(backend, spec, agent, false, log),
+            Err(_) => return launch(backend, spec, agent, false, log, extra),
         },
         Some(Agent::Claude) => {
-            let term = claude::headless(spec, log.clone())?;
-            term.on_exit(Box::new(move || log.close()));
-            return Ok((term, false));
+            spec.argv.extend(extra);
+            return Ok((claude::headless(spec, log)?, false, None));
         }
         Some(Agent::Codex) => Box::new(codex::prepare(&mut spec, log.clone())?),
         None => {
             log.close();
-            return Ok((backend.start(spec)?, true));
+            return Ok((backend.start(spec)?, true, None));
         }
     };
-    let term = backend.start(spec)?;
-    term.on_exit(Box::new(move || {
-        drop(guard);
-        log.close();
-    }));
-    Ok((term, true))
+    spec.argv.splice(insert_at..insert_at, extra);
+    Ok((backend.start(spec)?, true, Some(guard)))
 }
 
 fn write_error(id: &str, error: std::io::Error) -> DispatchError {
@@ -551,6 +638,7 @@ fn describe(h: &Held) -> Session {
         name: h.name.clone(),
         kind: h.kind.clone(),
         agent: h.agent.map(|a| a.name().to_owned()),
+        options: h.options.clone(),
         screen: h.screen,
         cwd: h.cwd.clone(),
         started: h.started,

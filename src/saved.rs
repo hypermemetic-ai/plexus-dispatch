@@ -9,6 +9,7 @@ pub(crate) struct Saved {
     pub kind: String,
     pub cwd: String,
     pub agent: String,
+    pub options: Option<crate::dispatch::LaunchOptions>,
     pub native: String,
 }
 
@@ -32,6 +33,7 @@ impl Saved {
             kind: format!("resume:{}", self.id),
             cwd: self.cwd.clone(),
             agent: Some(self.agent.clone()),
+            options: self.options.clone(),
             screen: self.agent == "codex",
             cols: 120,
             rows: 40,
