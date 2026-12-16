@@ -28,6 +28,7 @@ use terminal::{Backend, Event, Size, Spec, Status, Terminal};
 struct Registry {
     backend: Box<dyn Backend>,
     programs: Programs,
+    restoring: tokio::sync::Mutex<()>,
     sessions: Mutex<Vec<Held>>,
     next_id: AtomicU64,
     instance: std::hash::RandomState,
@@ -371,7 +372,7 @@ pub mod dispatch {
         /// `programs`.
         pub fn new(backend: Box<dyn Backend>, programs: Programs) -> Dispatch {
             Dispatch {
-                registry: Arc::new(Registry { backend, programs, sessions: Mutex::default(), next_id: AtomicU64::new(1), instance: Default::default(), history: Mutex::default() }),
+                registry: Arc::new(Registry { backend, programs, restoring: Default::default(), sessions: Mutex::default(), next_id: AtomicU64::new(1), instance: Default::default(), history: Mutex::default() }),
                 history_enabled: false,
                 may_write: Arc::new(|| true),
                 providers: Default::default(),
@@ -455,9 +456,7 @@ pub mod dispatch {
             // symlink cannot move the child elsewhere after the authorization check.
             let spec = Spec { argv: argv.to_vec(), cwd: programs::fd_path(&folder), env, size };
             let started = resume.map_or_else(now_ms, |s| s.started);
-            let persistent = self.registry.programs.directory.as_ref().filter(|_| {
-                matches!(agent, Some(Agent::Codex)) || (matches!(agent, Some(Agent::Claude)) && !screen)
-            });
+            let persistent = self.registry.programs.directory.as_ref().filter(|_| agent.is_some());
             let id = if let Some(s) = resume { s.id.clone() }
                 else if persistent.is_some() { session_id().map_err(|e| DispatchError::Failed(e.to_string()))? }
                 else { self.registry.next_id.fetch_add(1, Ordering::Relaxed).to_string() };
@@ -466,9 +465,10 @@ pub mod dispatch {
                 let record = saved::Saved {
                     id:id.clone(), started, kind:kind.clone(), cwd:cwd.clone(),
                     agent:agent.unwrap().name().into(), native:resume.map(|s|s.native.clone()).unwrap_or_default(), options:options.clone(),
-                    route:approved.route, choice:approved.choice.clone(),
+                    route:approved.route, choice:approved.choice.clone(), running:false, screen:None,
                 };
-                let _ = log.checkpoint.set((dir.clone(),record));
+                let restart = self.registry.programs.restart_agents != Some(false);
+                let _ = log.checkpoint.set(saved::Checkpoint::new(dir.clone(), record, restart));
             }
             if agent.is_some() {
                 log.start_session(
@@ -478,12 +478,20 @@ pub mod dispatch {
             }
             self.require_write()?;
             let (term, screen, observer) = launch(self, spec, agent, screen, log.clone(), approved.args, approved.grant.as_ref())?;
+            if let Some(checkpoint) = log.checkpoint.get()
+                && checkpoint.launched(screen).is_err()
+            {
+                log.gap("Could not save running session state", None);
+            }
             let images = Arc::new(images::Images::default());
             let ended = images.clone();
             let term: Arc<dyn Terminal> = Arc::from(term);
             let weak = Arc::downgrade(&term);
             let events = log.clone();
             term.on_exit(Box::new(move || {
+                // Dropping the host registry tears down its PTYs. Only an
+                // independent process exit should clear the restart intent.
+                if weak.strong_count() != 0 { events.stopped(); }
                 drop(observer);
                 ended.close();
                 if agent.is_some() {
@@ -676,7 +684,10 @@ pub mod dispatch {
         /// Answers once it has ended; its last screen stays readable.
         pub async fn stop(&self, id: String) -> Result<Session, DispatchError> {
             self.require_session_write(&id)?;
-            let term = self.term(&id)?;
+            let (term,log) = self.registry.sessions.lock().unwrap().iter()
+                .find(|h| h.id == id).map(|h| (h.term.clone(), h.log.clone()))
+                .ok_or_else(|| DispatchError::NotFound(id.clone()))?;
+            log.stopped();
             let _ = term.stop().await;
             self.session(&id)
         }
@@ -713,6 +724,72 @@ pub struct LaunchChoices {
 }
 
 impl Dispatch {
+    /// Restore only the running set of this host, after acquiring its daemon
+    /// lock. Never start a turn, replay input, or expose a bulk-start RPC.
+    /// Explicit resume and startup compete for the same single-use handle.
+    pub async fn restore_agents(&self) -> usize {
+        self.restore_running(true).await
+    }
+
+    /// At local startup there is no signed browser grant yet. Leave any
+    /// profile-backed records for the first authorized terminal connection.
+    pub async fn restore_local_agents(&self) -> usize {
+        self.restore_running(false).await
+    }
+
+    async fn restore_running(&self, profiles: bool) -> usize {
+        use futures::StreamExt;
+        let _guard = self.registry.restoring.lock().await;
+        if self.require_write().is_err() {
+            return 0;
+        }
+        let programs = &self.registry.programs;
+        if programs.restart_agents == Some(false) {
+            // A later change of policy must not bring back an old running set.
+            if let Some(dir) = &programs.directory {
+                for saved in programs.saved.lock().unwrap().values_mut().filter(|s| s.running) {
+                    if saved.disarm(dir).is_err() {
+                        eprintln!("Could not clear an agent's restart state.");
+                    }
+                }
+            }
+            return 0;
+        }
+        // Provider checks may read the host's own store. Leave the session
+        // catalog unlocked while deciding which profiles this writer has.
+        let pending: Vec<_> = programs.saved.lock().unwrap().values()
+            .filter(|s| s.running).cloned().collect();
+        let ids: Vec<_> = pending.into_iter().filter(|s| {
+            s.choice.as_ref().is_none_or(|c| c.profile.is_none())
+                || (profiles && self.has_resume_profile(s))
+        }).map(|s| s.id).collect();
+        let requested = ids.len();
+        let restored = futures::stream::iter(ids)
+            .map(|id| async move {
+                match self.start(format!("resume:{id}"), String::new(), None, None, None, None).await {
+                    Ok(session) => session.alive,
+                    Err(_) => {
+                        // Leave a failed launch available for manual review. A
+                        // future reconnect must not keep trying the same route.
+                        if let Some(dir) = &self.registry.programs.directory
+                            && let Some(record) = self.registry.programs.saved.lock().unwrap().get_mut(&id)
+                            && record.disarm(dir).is_err()
+                        {
+                            eprintln!("Could not save the failed agent's restart state.");
+                        }
+                        false
+                    }
+                }
+            })
+            .buffer_unordered(4)
+            .filter(|ok| std::future::ready(*ok))
+            .count().await;
+        if restored != requested {
+            eprintln!("Restored {restored} of {requested} agents. Check remaining sessions before resuming.");
+        }
+        restored
+    }
+
     /// A private launch picker only needs configured roots and structured
     /// agent identifiers. Never send arguments, environment or saved sessions.
     /// The start call still checks the requested program and opened directory.

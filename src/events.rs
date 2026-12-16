@@ -56,7 +56,7 @@ const BYTE_LIMIT: usize = 512 * 1024;
 
 pub(crate) struct EventLog {
     pub(crate) native: std::sync::OnceLock<String>,
-    pub(crate) checkpoint: std::sync::OnceLock<(std::path::PathBuf, crate::saved::Saved)>,
+    pub(crate) checkpoint: std::sync::OnceLock<crate::saved::Checkpoint>,
     session: String,
     agent: String,
     state: Mutex<State>,
@@ -112,15 +112,23 @@ impl EventLog {
     }
 
     pub(crate) fn resume_id(&self) -> Option<&str> {
-        self.checkpoint.get().map(|(_, s)| s.native.as_str()).filter(|id| !id.is_empty())
+        self.checkpoint.get().and_then(crate::saved::Checkpoint::resume_id)
     }
 
     pub(crate) fn remember(&self, id: &str) {
         let _ = self.native.set(id.to_owned());
-        if let Some((dir, s)) = self.checkpoint.get()
-            && s.save(dir, id).is_err()
+        if let Some(checkpoint) = self.checkpoint.get()
+            && checkpoint.remember(id).is_err()
         {
             self.gap("Could not save session for resume", None);
+        }
+    }
+
+    pub(crate) fn stopped(&self) {
+        if let Some(checkpoint) = self.checkpoint.get()
+            && checkpoint.stopped().is_err()
+        {
+            self.gap("Could not save stopped session state", None);
         }
     }
 

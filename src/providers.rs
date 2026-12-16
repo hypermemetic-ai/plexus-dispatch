@@ -272,6 +272,15 @@ fn public_binding(
 }
 
 impl Dispatch {
+    /// A writer without this profile must leave the pending restart for
+    /// the right account. Launch still revalidates the exact saved route.
+    pub(crate) fn has_resume_profile(&self, saved: &Saved) -> bool {
+        let Some(mut choice) = saved.choice.clone() else { return false };
+        let Ok(program) = self.registry.programs.structured(&saved.kind) else { return false };
+        self.providers.classify(&saved.kind, &saved.cwd, program, &mut choice)
+            .is_ok_and(|grant| grant.is_some())
+    }
+
     /// Watch-only and differently authorized mounts can still see history
     /// under the terminal-read policy. Keep the profile identity scoped.
     pub(crate) fn can_read_choice(&self, kind: &str, cwd: &str, original: &ModelChoice) -> bool {

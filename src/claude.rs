@@ -74,8 +74,10 @@ fn validate(spec: &Spec, plugin: &Path, home: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn prepare(spec: &mut Spec, log: Arc<EventLog>) -> io::Result<Collector> {
-    let id = session_id()?;
-    log.remember(&id);
+    let (flag, id) = match log.resume_id() {
+        Some(id) => ("--resume", id.to_owned()),
+        None => ("--session-id", session_id()?),
+    };
     let token = hex(&random::<32>()?);
     let files = tempfile::Builder::new().prefix("dispatch-").tempdir()?;
     fs::set_permissions(files.path(), fs::Permissions::from_mode(0o700))?;
@@ -140,7 +142,8 @@ pub(crate) fn prepare(spec: &mut Spec, log: Arc<EventLog>) -> io::Result<Collect
             }
         });
     })?;
-    spec.argv.extend(["--session-id".into(), id, "--plugin-dir".into(), plugin.to_string_lossy().into_owned()]);
+    protected.remember(&id);
+    spec.argv.extend([flag.into(), id, "--plugin-dir".into(), plugin.to_string_lossy().into_owned()]);
     spec.env.insert("PLEXUS_DISPATCH_CLAUDE_SOCKET".into(), path.to_string_lossy().into_owned());
     spec.env.insert("PLEXUS_DISPATCH_CLAUDE_TOKEN".into(), token);
     protected.protect(spec);

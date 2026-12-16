@@ -183,6 +183,21 @@ Claude uses its plan permission mode. Codex uses `/plan` on
 its first prompt. A saved selection resumes only when the same route and
 grant still match. The computer then issues a fresh selection.
 
+### Resuming agents after a host restart
+
+With `"remember_agents": true` in the program list, Dispatch records the
+native session ID and running state once the agent has launched. The host
+calls `restore_local_agents()` after taking exclusive ownership of the
+session directory. A group host calls `restore_agents()` on a writable
+Dispatch instance after authorization. Profile-backed sessions wait for
+that authorization. Both calls use the same checks as an explicit resume.
+
+Only running Codex and Claude sessions with a known native ID qualify.
+Restoring keeps the original Dispatch ID and project. It launches no new
+turn and replays no input. Stopped agents, older records without a running
+marker and failed starts require manual resume. Shells and imported history
+are excluded. Set `"restart_agents": false` to keep manual resume only.
+
 ### Discovery and host checks
 
 The machine may set `provider`, `profile` and `access` on a program and

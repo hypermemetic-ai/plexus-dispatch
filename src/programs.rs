@@ -14,6 +14,8 @@ use crate::DispatchError;
 #[serde(default, deny_unknown_fields)]
 pub struct Programs {
     remember_agents: bool,
+    /// Remembered agents restart unless this computer explicitly opts out.
+    pub(crate) restart_agents: Option<bool>,
     #[serde(skip)]
     pub(crate) directory: Option<PathBuf>,
     #[serde(skip)]

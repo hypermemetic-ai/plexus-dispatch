@@ -21,6 +21,7 @@ request = {"id": 991, "method": "item/commandExecution/requestApproval",
            "params": {"threadId": "parent", "turnId": "turn", "itemId": "tool",
                       "startedAtMs": 1, "command": "APPROVAL PAYLOAD"}}
 report = {"screen_replies": [], "observer_replies": []}
+saved_thread = os.environ.get("STANDIN_THREAD_ID")
 
 
 def save_report():
@@ -119,7 +120,10 @@ async def serve(reader, writer):
                 assert not msg['params']['capabilities'].get('requiredHumanApproval')
                 result = {}
             elif method == "thread/loaded/list":
-                result = {"data": ["parent", "child"]}
+                result = {"data": [saved_thread] if saved_thread else ["parent", "child"]}
+            elif method == "thread/resume" and saved_thread:
+                assert msg["params"] == {"threadId": saved_thread}
+                result = {"thread": {"id": saved_thread, "turns": []}}
             elif method == "thread/read":
                 result = {"thread": {"id": msg["params"]["threadId"], "parentThreadId": None if msg["params"]["threadId"] == "parent" else "parent"}}
             elif method == "thread/resume":
@@ -185,7 +189,13 @@ async def main(path):
     async with await asyncio.start_unix_server(serve, physical):
         if physical != path:
             os.symlink(physical, path)
-        await shutdown.wait()
+        if saved_thread:
+            # The restart test deliberately exits Dispatch without cleanup.
+            owner = os.getppid()
+            while os.getppid() == owner and not shutdown.is_set():
+                await asyncio.sleep(0.025)
+        else:
+            await shutdown.wait()
     if os.path.exists(physical):
         os.unlink(physical)
     if physical != path:

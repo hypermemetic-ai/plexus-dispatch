@@ -475,6 +475,11 @@ async fn revocation_stops_new_input_and_resume_requires_the_original_route() {
     assert!(matches!(denied.resize(id.clone(), 80, 25), Err(DispatchError::Refused(_))));
     assert!(timeout(Duration::from_millis(50), machine.gateway.accept()).await.is_err());
     service.stop(id.clone()).await.unwrap();
+    let stopped = fs::read_to_string(&checkpoint).unwrap();
+    let mut expected: Value = serde_json::from_str(&original).unwrap();
+    assert_eq!(expected["running"], true);
+    expected["running"] = json!(false);
+    assert_eq!(serde_json::from_str::<Value>(&stopped).unwrap(), expected);
     drop(denied);
     drop(service);
     let next = machine.dispatch(config.clone()).with_provider_env(bindings);
@@ -486,7 +491,7 @@ async fn revocation_stops_new_input_and_resume_requires_the_original_route() {
         changed.start(resume.clone(), String::new(), None, None, None, None).await,
         Err(DispatchError::Refused(_))
     ));
-    assert_eq!(fs::read_to_string(&checkpoint).unwrap(), original);
+    assert_eq!(fs::read_to_string(&checkpoint).unwrap(), stopped);
     assert_eq!(next.sessions().len(), 1);
     assert_eq!(next.sessions()[0].kind, resume);
     let same = next.with_provider_access(ready);
