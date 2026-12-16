@@ -40,14 +40,46 @@ impl Agent {
 #[serde(untagged, deny_unknown_fields)]
 pub(crate) enum Program {
     Plain(Vec<String>),
-    Agent { argv: Vec<String>, agent: Agent, screen: Option<bool> },
+    Agent(Box<AgentProgram>),
+}
+
+/// The optional lists replace provider defaults. An empty list disables
+/// that choice, including discovery of commands or skills on disk.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentProgram {
+    pub argv: Vec<String>,
+    pub agent: Agent,
+    pub screen: Option<bool>,
+    pub models: Option<Vec<Model>>,
+    pub efforts: Option<Vec<String>>,
+    pub plan: Option<bool>,
+    pub commands: Option<Vec<Shortcut>>,
+    pub skills: Option<Vec<Shortcut>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Model {
+    pub id: String,
+    pub label: Option<String>,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Shortcut {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
 }
 
 impl Program {
     pub(crate) fn launch(&self) -> (&[String], Option<Agent>, bool) {
         match self {
             Self::Plain(argv) => (argv, None, true),
-            Self::Agent { argv, agent, screen } => (argv, Some(*agent), screen.unwrap_or(true)),
+            Self::Agent(p) => (&p.argv, Some(p.agent), p.screen.unwrap_or(true)),
         }
     }
 }
@@ -75,6 +107,9 @@ impl Programs {
             let (argv, agent, screen) = program.launch();
             if !screen && !matches!(agent, Some(Agent::Claude)) {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "only Claude supports screen:false"));
+            }
+            if let Program::Agent(p) = program {
+                p.validate_options()?;
             }
             if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
                 || !argv.first().is_some_and(|exe| Path::new(exe).is_absolute() && Path::new(exe).is_file())
