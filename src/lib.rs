@@ -63,15 +63,103 @@ pub mod dispatch {
         pub pid: Option<u32>,
     }
 
-    /// One item of native agent JSON, or a gap when records were lost.
+    /// One public response. Turn, actor and item identify the source across
+    /// incremental updates, snapshots and replay. An absent actor is the root.
     pub struct AgentItem {
         pub session: String,
         pub offset: u64,
         /// Milliseconds since the Unix epoch.
         pub time: u64,
         pub agent: String,
-        pub kind: String,
-        pub data: Json,
+        pub turn: Option<String>,
+        pub actor: Option<String>,
+        pub item: Option<String>,
+        pub response: AgentResponse,
+    }
+
+    pub struct TokenUsage {
+        pub input: u64,
+        pub output: u64,
+        pub cache_read: u64,
+        pub cache_write: u64,
+        /// Cost of the run so far. Do not add successive values.
+        pub cumulative_cost_usd: Option<f64>,
+    }
+
+    pub struct SubagentUsage {
+        pub total_tokens: u64,
+        pub tool_uses: u64,
+        pub duration_ms: u64,
+    }
+
+    /// The public agent stream. A message replaces the text deltas for its
+    /// item. Input events describe requests handled in the agent terminal.
+    pub enum AgentResponse {
+        #[wire("session.started")]
+        SessionStarted {
+            session: String, model: Option<String>, harness_version: Option<String>,
+            permission_mode: Option<String>,
+        },
+        #[wire("turn.started")]
+        TurnStarted { origin: String },
+        #[wire("user.message")]
+        UserMessage { text: String, by: Option<String> },
+        #[wire("text.delta")]
+        TextDelta { text: String },
+        /// A published summary or plan, or an activity indicator with empty text.
+        #[wire("thinking.delta")]
+        ThinkingDelta { text: String, kind: String, snapshot: bool },
+        Message { text: String },
+        #[wire("tool.call")]
+        ToolCall { id: String, name: String, input: Option<Json>, delta: Option<String> },
+        #[wire("tool.result")]
+        ToolResult {
+            id: String, is_error: bool, output: Option<Json>, delta: Option<String>,
+            status: Option<String>,
+        },
+        Tokens { usage: TokenUsage },
+        #[wire("input.requested")]
+        InputRequested { id: String, kind: String, description: Option<String> },
+        #[wire("input.resolved")]
+        InputResolved { id: String, outcome: String, by: Option<String> },
+        #[wire("input.rerouted")]
+        InputRerouted { id: String, route: String },
+        #[wire("input.outcome_unknown")]
+        InputOutcomeUnknown { id: String },
+        #[wire("subagent.started")]
+        SubagentStarted {
+            id: String, parent: Option<String>, tool_use: Option<String>,
+            agent_type: Option<String>, description: String, background: bool,
+            depth: u32, resumed: bool,
+        },
+        #[wire("subagent.progress")]
+        SubagentProgress {
+            id: String, description: String, last_tool: Option<String>, usage: Option<SubagentUsage>,
+        },
+        #[wire("subagent.ended")]
+        SubagentEnded {
+            id: String, status: String, summary: Option<String>, usage: Option<SubagentUsage>,
+        },
+        #[wire("task.started")]
+        TaskStarted {
+            id: String, owner: Option<String>, tool_use: Option<String>,
+            task_type: String, description: String,
+        },
+        #[wire("task.ended")]
+        TaskEnded { id: String, status: String, summary: Option<String> },
+        #[wire("turn.parked")]
+        TurnParked { calls: Vec<String> },
+        #[wire("turn.terminal")]
+        TurnTerminal {
+            status: String, detail: Option<String>, thread_disposition: Option<String>,
+            stopped_by: Option<String>,
+        },
+        #[wire("run.ended")]
+        RunEnded { run: String, reason: String, exit_code: Option<i32>, signal: Option<String> },
+        /// A named provider extension carrying only its public data.
+        Native { name: String, data: Json },
+        /// A loss notice, including the unavailable range when known.
+        Gap { reason: String, from: Option<u64>, to: Option<u64>, dropped: Option<u64> },
     }
 
     /// The screen as it is now: enough for a renderer that starts empty to
