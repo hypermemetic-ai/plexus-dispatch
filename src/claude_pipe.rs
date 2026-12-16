@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use futures::{StreamExt, channel::oneshot};
 use serde_json::{Value, json};
 
-use crate::events::EventLog;
+use crate::events::{EventLog, claude::ClaudeEvents};
 use crate::terminal::{Event, Events, Size, Snapshot, Spec, Status, Terminal, pty::end_all};
 
 const MAX_LINE: usize = 1024 * 1024;
@@ -40,6 +40,7 @@ pub(crate) fn headless(spec: Spec, log: Arc<EventLog>) -> io::Result<Box<dyn Ter
         Some(id) => ("--resume",id.to_owned()),
         None => ("--session-id",super::session_id()?),
     };
+    log.protect(&spec);
     let mut cmd = Command::new(&spec.argv[0]);
     cmd.args(&spec.argv[1..]).args([flag, &id, "--print", "--verbose",
         "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages"])
@@ -54,13 +55,19 @@ pub(crate) fn headless(spec: Spec, log: Arc<EventLog>) -> io::Result<Box<dyn Ter
     let stdout = running.0.stdout.take().unwrap();
     let (input, rx) = mpsc::sync_channel(16);
     let state = Arc::new(Mutex::new(State { status: Status::Running, input: Some(input), on_exit: vec![] }));
+    let events = Arc::new(Mutex::new(ClaudeEvents::new(&id)));
+    let sending = events.clone();
     let writing = log.clone();
     std::thread::Builder::new().name("dispatch-claude-input".into())
-        .spawn(move || { let _ = write_lines(stdin, rx, &writing); })?;
+        .spawn(move || {
+            if write_lines(stdin, rx, &writing, &sending).is_err() {
+                writing.gap("Claude input could not be delivered", None);
+            }
+        })?;
     let reader = std::thread::Builder::new().name("dispatch-claude-output".into())
         .spawn(move || {
-            if read_lines(BufReader::new(stdout), &log).is_err() {
-                log.push("gap", json!({"reason":"Claude stream-json read failed; items may be missing"}));
+            if read_lines(BufReader::new(stdout), &log, &events).is_err() {
+                log.gap("Claude stream-json read failed; items may be missing", None);
             }
         })?;
     let waiting = state.clone();
@@ -79,7 +86,12 @@ pub(crate) fn headless(spec: Spec, log: Arc<EventLog>) -> io::Result<Box<dyn Ter
     Ok(Box::new(Pipe { pid, size: spec.size, state }))
 }
 
-fn write_lines(mut stdin: impl Write, rx: mpsc::Receiver<Vec<u8>>, log: &EventLog) -> io::Result<()> {
+fn write_lines(
+    mut stdin: impl Write,
+    rx: mpsc::Receiver<Vec<u8>>,
+    log: &EventLog,
+    events: &Mutex<ClaudeEvents>,
+) -> io::Result<()> {
     let mut line = Vec::new();
     let mut cr = false;
     let mut overflow = false;
@@ -90,13 +102,16 @@ fn write_lines(mut stdin: impl Write, rx: mpsc::Receiver<Vec<u8>>, log: &EventLo
             match b {
                 b'\r' | b'\n' => {
                     if overflow {
-                        log.push("gap", json!({"dropped":1,"reason":"input line exceeds 1 MiB"}));
+                        log.gap("input line exceeds 1 MiB", Some(1));
                     } else if !line.is_empty() {
-                        let item = json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":String::from_utf8_lossy(&line)}]}});
+                        let prompt = String::from_utf8_lossy(&line);
+                        let item = json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":prompt}]}});
                         serde_json::to_writer(&mut stdin, &item)?;
+                        // Reserve the turn before Claude can see the line terminator.
+                        // Never hold the collector mutex while writing to the pipe.
+                        events.lock().unwrap().submit(log, &prompt);
                         stdin.write_all(b"\n")?;
                         stdin.flush()?;
-                        log.push("user", item);
                     }
                     line.clear();
                     overflow = false;
@@ -111,10 +126,9 @@ fn write_lines(mut stdin: impl Write, rx: mpsc::Receiver<Vec<u8>>, log: &EventLo
     Ok(())
 }
 
-fn read_lines(mut reader: impl BufRead, log: &EventLog) -> io::Result<()> {
+fn read_lines(mut reader: impl BufRead, log: &EventLog, events: &Mutex<ClaudeEvents>) -> io::Result<()> {
     let mut line = Vec::new();
     let mut overflow = false;
-    let mut in_turn = false;
     loop {
         let buf = reader.fill_buf()?;
         let eof = buf.is_empty();
@@ -125,53 +139,23 @@ fn read_lines(mut reader: impl BufRead, log: &EventLog) -> io::Result<()> {
         reader.consume(n + usize::from(end.is_some()));
         if end.is_some() || eof {
             if overflow {
-                log.push("gap", json!({"dropped":1,"reason":"stream-json line exceeds 1 MiB"}));
+                log.gap("stream-json line exceeds 1 MiB", Some(1));
             } else if !line.is_empty() {
                 if let Ok(item) = serde_json::from_slice::<Value>(&line) {
-                    collect(item, log, &mut in_turn);
+                    events.lock().unwrap().stream(log, &item);
                 } else {
-                    log.push("gap", json!({"dropped":1,"reason":"invalid stream-json line"}));
+                    log.gap("invalid stream-json line", Some(1));
                 }
             }
             line.clear();
             overflow = false;
         }
         if eof {
-            if in_turn { log.push("gap", json!({"reason":"Claude stream-json ended during a turn"})); }
+            if events.lock().unwrap().in_turn() { log.gap("Claude stream-json ended during a turn", None); }
             break
         }
     }
     Ok(())
-}
-
-fn collect(item: Value, log: &EventLog, in_turn: &mut bool) {
-    let kind = match item["type"].as_str() {
-        // System and control messages can carry configuration or requests.
-        Some("system" | "control_request" | "control_response" | "control_cancel_request") => return,
-        Some("result") => { *in_turn = false; "turn-end" }
-        Some("user") if item["message"]["content"].as_array().is_some_and(|blocks|
-            blocks.iter().any(|b| b["type"] == "tool_result")) => "tool",
-        // The input path already recorded the prompt. The assistant snapshot
-        // repeats the blocks just received as stream_event deltas.
-        Some("user" | "assistant") => return,
-        Some("stream_event") => {
-            let event = &item["event"];
-            match event["type"].as_str() {
-                Some("message_start") if !*in_turn => { *in_turn = true; "turn-start" }
-                Some("content_block_delta") => match event["delta"]["type"].as_str() {
-                    Some("text_delta") => "text",
-                    Some("thinking_delta") => "thinking",
-                    Some("input_json_delta") => "tool",
-                    _ => "unknown",
-                },
-                Some("content_block_start") if event["content_block"]["type"] == "tool_use" => "tool",
-                Some("message_start" | "message_delta" | "message_stop" | "content_block_start" | "content_block_stop") => "engine",
-                _ => "unknown",
-            }
-        }
-        _ => "unknown",
-    };
-    log.push(kind, item);
 }
 
 impl Pipe {

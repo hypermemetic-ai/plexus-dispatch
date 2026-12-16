@@ -17,7 +17,7 @@ test("blocked collector never holds a chunk; batches are bounded, ordered and re
   }}};
   let generated = 0;
   const native = async function* () {
-    for (; generated < 1000; generated++) yield {kind: "text", index: 0, text: "Ω".repeat(500), ref: generated};
+    for (; generated < 1000; generated++) yield {kind: "text", index: generated, text: "Ω".repeat(500), ref: generated};
     return {stopReason: "end_turn"};
   };
   const stream = hooks["turn.step"](host, {turnId: "t", index: 0}, native);
@@ -36,5 +36,33 @@ test("blocked collector never holds a chunk; batches are bounded, ordered and re
   assert.equal(gap.event, "gap");
   assert.ok(gap.dropped > 0);
   assert.equal(records.length + gap.dropped, 1000);
-  assert.deepEqual(records.map(r => r.chunk.ref), Array.from({length: records.length}, (_, i) => i));
+  assert.deepEqual(records.map(r => r.chunk.index), Array.from({length: records.length}, (_, i) => i));
+});
+
+test("the hook passes through the native stream but never queues private reasoning or request bodies", async () => {
+  const hooks = {};
+  register((name, fn) => { hooks[name] = fn; });
+  const posts = [];
+  const host = {env: {get: () => "token"}, http: {fetch: async (_url, {body}) => {
+    posts.push(...JSON.parse(body));
+    return {ok: true};
+  }}};
+  const e = {turnId: "t", index: 2, request: "PRIVATE-request", agentId: "a"};
+  const original = [
+    {kind: "thinking", index: 0, text: "PRIVATE-thinking", signature: "PRIVATE-signature"},
+    {kind: "engine", ref: "PRIVATE-reference"},
+    {kind: "text", index: 1, text: "visible", request: "PRIVATE-request"},
+  ];
+  const output = [];
+  const stream = hooks["turn.step"](host, e, async function* () { yield* original; });
+  for await (const chunk of stream) output.push(chunk);
+  hooks["classic.SubagentStart"](host, {agent_id:"a",agent_type:"search",prompt:"PRIVATE-task"}, e => e);
+  hooks["classic.SubagentStop"](host, {agent_id:"a",last_assistant_message:"PRIVATE-answer"}, e => e);
+  await tick();
+  assert.deepEqual(output, original);
+  assert.deepEqual(posts[0].chunk, {kind:"thinking",index:0});
+  assert.equal(posts[2].chunk.text, "visible");
+  assert.equal(posts[3].agent_type, "search");
+  assert.equal(posts[4].agent_id, "a");
+  assert.doesNotMatch(JSON.stringify(posts), /PRIVATE-/);
 });

@@ -57,6 +57,29 @@ function put($, data) {
   } catch { droppedTail++; }
 }
 
+// Keep hook context and private reasoning out of the queue. The collector
+// independently restricts the public wire data, including future extensions.
+function chunkForCollector(chunk) {
+  const {kind, index} = chunk;
+  switch (kind) {
+    case "text": return {kind, index, text: chunk.text};
+    case "thinking": return {kind, index};
+    case "tool": return {kind, index, id: chunk.id, name: chunk.name, input: chunk.input};
+    case "input": return {kind, index, json: chunk.json};
+    case "stop": case "usage": return {kind, index, usage: chunk.usage};
+    case "engine": return {kind};
+    default: {
+      const safe = {kind, index};
+      for (const [key, value] of Object.entries(chunk)) {
+        if (!/context|request|thinking|reasoning|private|secret|token|hook|system|prompt|signature|engine|raw|ref/i.test(key)) {
+          safe[key] = value;
+        }
+      }
+      return safe;
+    }
+  }
+}
+
 export function register(on) {
   on("session.start", ($, e, next) => {
     void drain($, true);
@@ -65,7 +88,7 @@ export function register(on) {
   });
   on("prompt.submit", ($, e, next) => {
     if (!e.isMeta && e.origin.kind === "composer")
-      put($, { event: "prompt.submit", text: e.text, origin: e.origin, turnId: e.turnId });
+      put($, { event: "prompt.submit", text: e.text, turnId: e.turnId });
     return next(e);
   });
   on("turn.start", ($, e, next) => {
@@ -77,18 +100,38 @@ export function register(on) {
     try {
       for (;;) {
         const r = await it.next();
-        if (r.done) return r.value;
-        put($, { event: "turn.step", turnId: e.turnId, step: e.index, agentId: e.agentId, chunk: r.value.kind === "engine" ? { kind: "engine", ref: r.value.ref } : r.value });
+        if (r.done) {
+          if (r.value?.usage) put($, { event: "turn.step", turnId: e.turnId, step: e.index, agentId: e.agentId,
+            chunk: {kind: "usage", usage: r.value.usage} });
+          return r.value;
+        }
+        put($, { event: "turn.step", turnId: e.turnId, step: e.index, agentId: e.agentId, chunk: chunkForCollector(r.value) });
         yield r.value;
       }
     } finally { await it.return?.(); }
   });
   on("classic.PostToolUse", ($, e, next) => {
-    put($, { event: "classic.PostToolUse", tool_use_id: e.tool_use_id, tool_name: e.tool_name, tool_response: e.tool_response, agentId: e.agent_id });
+    put($, { event: "classic.PostToolUse", session_id: e.session_id, tool_use_id: e.tool_use_id, tool_name: e.tool_name, tool_response: e.tool_response, agentId: e.agent_id });
     return next(e);
   });
   on("classic.PostToolUseFailure", ($, e, next) => {
-    put($, { event: "classic.PostToolUseFailure", tool_use_id: e.tool_use_id, tool_name: e.tool_name, error: e.error, agentId: e.agent_id });
+    put($, { event: "classic.PostToolUseFailure", session_id: e.session_id, tool_use_id: e.tool_use_id, tool_name: e.tool_name, error: e.error, agentId: e.agent_id });
+    return next(e);
+  });
+  on("classic.SubagentStart", ($, e, next) => {
+    put($, { event: "classic.SubagentStart", session_id: e.session_id, agent_id: e.agent_id, agent_type: e.agent_type });
+    return next(e);
+  });
+  on("classic.SubagentStop", ($, e, next) => {
+    put($, { event: "classic.SubagentStop", session_id: e.session_id, agent_id: e.agent_id });
+    return next(e);
+  });
+  on("classic.TaskCreated", ($, e, next) => {
+    put($, { event: "classic.TaskCreated", session_id: e.session_id, task_id: e.task_id, subject: e.task_subject, owner: e.teammate_name });
+    return next(e);
+  });
+  on("classic.TaskCompleted", ($, e, next) => {
+    put($, { event: "classic.TaskCompleted", session_id: e.session_id, task_id: e.task_id, summary: e.task_subject });
     return next(e);
   });
   on("turn.complete", ($, e, next) => {

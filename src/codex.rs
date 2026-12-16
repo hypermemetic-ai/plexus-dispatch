@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tungstenite::{Message, WebSocket, protocol::WebSocketConfig};
 
-use crate::events::EventLog;
+use crate::dispatch::AgentResponse;
+use crate::events::{EventLog, Source, codex::CodexEvents};
 use crate::terminal::{
     Spec,
     pty::{end_all, in_session},
@@ -34,6 +35,7 @@ pub(crate) struct Codex {
 }
 
 pub(crate) fn prepare(spec: &mut Spec, log: Arc<EventLog>) -> io::Result<Codex> {
+    log.protect(spec);
     let directory = tempfile::Builder::new()
         .prefix("dispatch-")
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -127,10 +129,7 @@ fn observe(socket: &Path, stopping: Arc<AtomicBool>, log: Arc<EventLog>) {
             client.follow(&mut thread_id, &mut history, &log, &mut reported)
         });
         if result.is_err() && !reported && !stopping.load(Ordering::Acquire) {
-            log.push(
-                "gap",
-                json!({"reason":"Codex observer disconnected; retrying from thread history"}),
-            );
+            log.gap("Codex observer disconnected; retrying from thread history", None);
             reported = true;
         }
         thread::sleep(RETRY);
@@ -144,7 +143,21 @@ fn invalid() -> io::Error {
 // Server requests (including approvals) have a method AND an id. They
 // never get a response or enter the log, even while awaiting our own RPC.
 fn is_notification(event: &Value, id: &str) -> bool {
-    event.get("id").is_none() && event["method"].is_string() && event["params"]["threadId"] == id
+    if event.get("id").is_some() {
+        return false;
+    }
+    let Some(method) = event["method"].as_str() else {
+        return false;
+    };
+    let params = &event["params"];
+    // Only known process-level public status notifications are unscoped.
+    match params.get("threadId") {
+        Some(thread) => thread == id,
+        None => matches!(
+            method,
+            "skills/changed" | "skills/updated" | "mcpServer/startupStatus/updated" | "mcpServer/status/updated"
+        ),
+    }
 }
 
 struct Client {
@@ -282,16 +295,10 @@ impl Client {
             replay.turns(&thread["turns"], history, &mut self.pending, log)?;
         }
         if replay.skip_through.is_some() {
-            log.push(
-                "gap",
-                json!({"reason":"Codex history no longer contains the previous turn"}),
-            );
+            log.gap("Codex history no longer contains the previous turn", None);
         }
         if self.overflow {
-            log.push(
-                "gap",
-                json!({"reason":"Codex notifications exceeded the join buffer"}),
-            );
+            log.gap("Codex notifications exceeded the join buffer", None);
         }
         Ok(())
     }
@@ -376,6 +383,7 @@ struct History {
     active: Option<String>,
     items: HashMap<String, (u64, bool)>,
     saturated: bool,
+    events: CodexEvents,
 }
 
 fn signature(value: &Value) -> u64 {
@@ -385,66 +393,45 @@ fn signature(value: &Value) -> u64 {
     hasher.finish()
 }
 
-fn item_kind(item: &Value) -> Option<&'static str> {
-    Some(match item["type"].as_str()? {
-        "hookPrompt" => return None,
-        "userMessage" => "user",
-        "agentMessage" => "text",
-        "plan" | "reasoning" => "thinking",
-        "commandExecution"
-        | "functionCallOutput"
-        | "fileChange"
-        | "mcpToolCall"
-        | "dynamicToolCall"
-        | "collabAgentToolCall"
-        | "webSearch"
-        | "imageView"
-        | "imageGeneration" => "tool",
-        _ => "unknown",
-    })
-}
-
 impl History {
-    fn begin(&mut self, id: &str, event: Value, log: &EventLog) {
+    fn begin(&mut self, id: &str, origin: &str, log: &EventLog) {
         if self.active.as_deref() != Some(id) && self.last_turn.as_deref() != Some(id) {
             self.active = Some(id.into());
             self.items.clear();
             self.saturated = false;
-            log.push("turn-start", event);
+            Source::turn(id).emit(log, AgentResponse::TurnStarted { origin: origin.into() });
         }
     }
 
-    fn end(&mut self, id: &str, event: Value, log: &EventLog) {
+    fn end(&mut self, id: &str, turn: &Value, log: &EventLog) {
         if self.last_turn.as_deref() != Some(id) {
             self.last_turn = Some(id.into());
             self.active = None;
             self.items.clear();
-            log.push("turn-end", event);
+            let status = turn["status"].as_str().unwrap_or("completed");
+            Source::turn(id).terminal(log, status, turn);
         }
     }
 
-    fn item(&mut self, item: &Value, completed: bool, replay: bool, event: &Value, log: &EventLog) {
-        let Some(kind) = item_kind(item) else { return };
+    fn item(&mut self, turn: Option<&str>, item: &Value, completed: bool, replay: bool, log: &EventLog) {
+        let mut new = true;
         if let Some(id) = item["id"].as_str() {
             let sig = signature(item);
-            if let Some((old, done)) = self.items.get_mut(id) {
-                if *done || (*old == sig && replay) {
-                    *done |= completed;
+            if let Some((old, done)) = self.items.get(id) {
+                if *done || (*old == sig && replay && !completed) {
                     return;
                 }
+                new = false;
             }
             if self.items.len() < 4096 && id.len() <= 160 {
                 self.items.insert(id.into(), (sig, completed));
             } else if !self.saturated {
                 self.saturated = true;
-                log.push(
-                    "gap",
-                    json!({"reason":"Codex active turn exceeded the backfill index"}),
-                );
+                log.gap("Codex active turn exceeded the backfill index", None);
             }
         }
         if !(self.saturated && replay) {
-            log.push(kind, event.clone());
+            self.events.item(log, turn.map(str::to_owned).or_else(|| self.active.clone()), item, completed, new);
         }
     }
 
@@ -455,49 +442,43 @@ impl History {
         if turn.is_some() && turn == self.last_turn.as_deref() && lifecycle_or_delta(method) {
             return;
         }
-        // Codex transport diagnostics and raw model input are not chat.
-        if method.starts_with("codex/event/")
-            || method.starts_with("rawResponseItem/")
-            || matches!(
-                method,
-                "thread/settings/updated" | "hook/started" | "hook/completed"
-            )
-        {
-            return;
-        }
-        let kind = match method {
+        match method {
             "turn/started" | "turn/completed" => {
-                if let Some(id) = turn {
-                    let mut value = event.clone();
-                    // The items are delivered individually, including on replay.
-                    if let Some(turn) = value["params"]["turn"].as_object_mut() {
-                        turn.remove("items");
+                let Some(id) = turn else {
+                    return;
+                };
+                if method == "turn/started" {
+                    let origin = p["turn"]["origin"].as_str().unwrap_or("prompt");
+                    self.begin(id, origin, log);
+                } else {
+                    // Completion may carry the only final snapshots. Reuse
+                    // the replay watermark so already-complete items stay single.
+                    if let Some(items) = p["turn"]["items"].as_array() {
+                        for item in items {
+                            self.item(Some(id), item, true, true, log);
+                        }
                     }
-                    if method == "turn/started" {
-                        self.begin(id, value, log);
-                    } else {
-                        self.end(id, value, log);
-                    }
+                    self.end(id, &p["turn"], log);
                 }
-                return;
             }
             "item/started" | "item/completed" => {
-                self.item(&p["item"], method == "item/completed", pending, &event, log);
-                return;
+                self.item(
+                    turn,
+                    &p["item"],
+                    method == "item/completed" || p["item"]["type"] == "userMessage",
+                    pending,
+                    log,
+                );
             }
-            "item/agentMessage/delta" => "text",
-            "item/plan/delta"
-            | "item/reasoning/textDelta"
-            | "item/reasoning/summaryTextDelta"
-            | "item/reasoning/summaryPartAdded" => "thinking",
-            "item/commandExecution/outputDelta"
-            | "item/commandExecution/terminalInteraction"
-            | "item/fileChange/outputDelta"
-            | "item/fileChange/patchUpdated"
-            | "item/mcpToolCall/progress" => "tool",
-            _ => "unknown",
-        };
-        log.push(kind, event);
+            _ => {
+                let source = Source {
+                    turn: turn.map(str::to_owned).or_else(|| self.active.clone()),
+                    actor: None,
+                    item: p["itemId"].as_str().map(str::to_owned),
+                };
+                self.events.notification(log, &source, method, p);
+            }
+        }
     }
 }
 
@@ -515,6 +496,8 @@ fn lifecycle_or_delta(method: &str) -> bool {
             | "item/reasoning/summaryTextDelta"
             | "item/commandExecution/outputDelta"
             | "item/fileChange/outputDelta"
+            | "item/fileChange/patchUpdated"
+            | "item/mcpToolCall/progress"
     )
 }
 
@@ -575,10 +558,7 @@ impl Replay {
                 false
             });
             if ambiguous {
-                log.push(
-                    "gap",
-                    json!({"reason":"Codex deltas overlapped an active history snapshot"}),
-                );
+                log.gap("Codex deltas overlapped an active history snapshot", None);
             }
             if let Some(last) = &self.skip_through {
                 if last == id {
@@ -586,19 +566,14 @@ impl Replay {
                 }
                 continue;
             }
-            let mut metadata = turn.clone();
-            metadata
-                .as_object_mut()
-                .ok_or_else(invalid)?
-                .remove("items");
-            history.begin(id, metadata.clone(), log);
+            history.begin(id, "resume", log);
             for item in items {
                 let complete =
                     done || item["completedAtMs"].is_number() || item["type"] == "userMessage";
-                history.item(item, complete, true, item, log);
+                history.item(Some(id),item,complete,true,log);
             }
             if done {
-                history.end(id, metadata, log);
+                history.end(id, turn, log);
             }
         }
         Ok(())

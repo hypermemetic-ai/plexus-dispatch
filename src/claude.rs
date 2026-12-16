@@ -7,14 +7,14 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{oneshot, watch};
 
-use crate::events::EventLog;
+use crate::events::{EventLog, claude::ClaudeEvents};
 use crate::terminal::Spec;
 
 #[path = "claude_pipe.rs"]
@@ -97,6 +97,8 @@ pub(crate) fn prepare(spec: &mut Spec, log: Arc<EventLog>) -> io::Result<Collect
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let (stop, mut stopped) = oneshot::channel::<()>();
     let bearer = format!("Bearer {token}");
+    let events = Arc::new(Mutex::new(ClaudeEvents::new(&id)));
+    let protected = log.clone();
     std::thread::Builder::new().name("dispatch-claude-events".into()).spawn(move || {
         runtime.block_on(async move {
             let Ok(listener) = tokio::net::UnixListener::from_std(listener) else { return };
@@ -110,7 +112,7 @@ pub(crate) fn prepare(spec: &mut Spec, log: Arc<EventLog>) -> io::Result<Collect
                 tokio::select! {
                     _ = &mut stopped => break,
                     _ = tokio::time::sleep_until(deadline), if !warned => {
-                        log.push("gap", serde_json::json!({"reason":"Claude mod has not checked in; items may be missing"}));
+                        log.gap("Claude mod has not checked in; items may be missing", None);
                         warned = true;
                     }
                     _ = activity.changed() => {
@@ -123,9 +125,10 @@ pub(crate) fn prepare(spec: &mut Spec, log: Arc<EventLog>) -> io::Result<Collect
                         let bearer = bearer.clone();
                         let log = log.clone();
                         let alive = alive.clone();
+                        let events = events.clone();
                         clients.spawn(async move {
                             let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                                let status = receive(&mut socket, &bearer, &log).await.unwrap_or("400 Bad Request");
+                                let status = receive(&mut socket, &bearer, &log, &events).await.unwrap_or("400 Bad Request");
                                 if status == "204 No Content" { alive.send_replace(()); }
                                 let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                                 let _ = socket.write_all(reply.as_bytes()).await;
@@ -139,10 +142,16 @@ pub(crate) fn prepare(spec: &mut Spec, log: Arc<EventLog>) -> io::Result<Collect
     spec.argv.extend(["--session-id".into(), id, "--plugin-dir".into(), plugin.to_string_lossy().into_owned()]);
     spec.env.insert("PLEXUS_DISPATCH_CLAUDE_SOCKET".into(), path.to_string_lossy().into_owned());
     spec.env.insert("PLEXUS_DISPATCH_CLAUDE_TOKEN".into(), token);
+    protected.protect(spec);
     Ok(Collector { _files: files, _stop: stop })
 }
 
-async fn receive(socket: &mut tokio::net::UnixStream, bearer: &str, log: &EventLog) -> io::Result<&'static str> {
+async fn receive(
+    socket: &mut tokio::net::UnixStream,
+    bearer: &str,
+    log: &EventLog,
+    events: &Mutex<ClaudeEvents>,
+) -> io::Result<&'static str> {
     let mut buffer = Vec::new();
     let mut chunk = [0; 2048];
     let header_end = loop {
@@ -178,25 +187,8 @@ async fn receive(socket: &mut tokio::net::UnixStream, bearer: &str, log: &EventL
     body.resize(len, 0);
     socket.read_exact(&mut body[have..]).await?;
     let Ok(items) = serde_json::from_slice::<Vec<Value>>(&body) else { return Ok("400 Bad Request"); };
-    for item in items {
-        let kind = match item["event"].as_str() {
-            Some("prompt.submit") => "user",
-            Some("turn.start") => "turn-start",
-            Some("turn.complete") => "turn-end",
-            Some("classic.PostToolUse" | "classic.PostToolUseFailure") => "tool",
-            Some("turn.step") => match item["chunk"]["kind"].as_str() {
-                Some("text") => "text",
-                Some("thinking") => "thinking",
-                Some("tool" | "input") => "tool",
-                Some("stop") => "step-end",
-                Some("engine") => "engine",
-                _ => "unknown",
-            },
-            Some("gap") => "gap",
-            _ => "unknown",
-        };
-        log.push(kind, item);
-    }
+    let mut events = events.lock().unwrap();
+    for item in items { events.hook(log, &item); }
     Ok("204 No Content")
 }
 
@@ -236,7 +228,7 @@ mod tests {
         log.close();
         let got = log.read(0).unwrap().collect::<Vec<_>>().await;
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].kind, "unknown");
+        assert!(matches!(&got[0].response, crate::dispatch::AgentResponse::Native { name, .. } if name == "future"));
         assert_eq!(got[0].offset, 1);
     }
 }

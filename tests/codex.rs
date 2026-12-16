@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use futures::StreamExt;
-use plexus_dispatch::{Dispatch, Programs, terminal::pty::Pty};
+use plexus_dispatch::{Dispatch, Programs, dispatch::AgentResponse as R, terminal::pty::Pty};
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 
@@ -21,6 +21,7 @@ async fn codex_screen_and_observer_retry_backfill_stream_tools_and_leave_approva
         .start(
             "mock".into(),
             temp.path().display().to_string(),
+            None,
             None,
             None,
             None,
@@ -54,7 +55,7 @@ async fn codex_screen_and_observer_retry_backfill_stream_tools_and_leave_approva
     until_screen("ready to type").await; // A resume was refused before the first user message.
     let keys = |s: &'static str| {
         service
-            .write(id.clone(), s.as_bytes().to_vec().into())
+            .write(id.clone(), s.as_bytes().to_vec())
             .unwrap()
     };
     keys("begin\r");
@@ -66,11 +67,10 @@ async fn codex_screen_and_observer_retry_backfill_stream_tools_and_leave_approva
             .await
             .unwrap()
             .unwrap();
-        let data: Value = serde_json::from_str(&event.data.0).unwrap();
         assert_eq!(event.agent, "codex");
         assert_eq!(event.offset, received.len() as u64 + 1);
-        let ready = data["params"]["delta"] == "first";
-        received.push((event.kind, data));
+        let ready = matches!(&event.response, R::TextDelta {text} if text=="first");
+        received.push(event);
         if ready {
             break;
         }
@@ -87,8 +87,9 @@ async fn codex_screen_and_observer_retry_backfill_stream_tools_and_leave_approva
             .await
             .unwrap()
             .unwrap();
-        let ended = event.kind == "turn-end";
-        received.push((event.kind, serde_json::from_str(&event.data.0).unwrap()));
+        let ended = matches!(event.response, R::TurnTerminal {..});
+        assert_eq!(event.offset, received.len() as u64 + 1);
+        received.push(event);
         if ended {
             break;
         }
@@ -101,7 +102,7 @@ async fn codex_screen_and_observer_retry_backfill_stream_tools_and_leave_approva
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(gap.kind, "gap");
+    assert!(matches!(gap.response, R::Gap {..}));
     until_screen("observer rejoined").await;
     assert!(
         timeout(Duration::from_millis(240), events.next())
@@ -121,34 +122,51 @@ async fn codex_screen_and_observer_retry_backfill_stream_tools_and_leave_approva
         json!([{"id":991,"result":{"decision":"accept"}}])
     );
 
-    let by_kind = |kind: &str| {
-        received
-            .iter()
-            .filter(|(k, _)| k == kind)
-            .map(|(_, v)| v.clone())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        by_kind("user").len(),
-        1,
-        "overlap between resume history and live items"
-    );
-    assert_eq!(by_kind("user")[0]["content"][0]["text"], "begin");
-    assert_eq!(
-        by_kind("text")
-            .iter()
-            .map(|v| v["params"]["delta"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["first", "second"]
-    );
-    assert_eq!(by_kind("tool")[0]["params"]["item"]["command"], "echo ok");
-    assert_eq!(
-        by_kind("tool")[1]["params"]["item"]["aggregatedOutput"],
-        "ok"
-    );
-    assert_eq!(by_kind("unknown")[0]["params"]["future"]["shape"], true);
-    assert_eq!(by_kind("thinking").len(), 1);
-    assert_eq!(by_kind("thinking")[0]["summary"][0], "earlier thought");
+    assert!(matches!(events.next().await.unwrap().response, R::RunEnded { .. }));
+    assert!(events.next().await.is_none());
+    assert!(matches!(received[0].response, R::SessionStarted { .. }));
+    let mut user = Vec::new();
+    let mut answers = Vec::new();
+    let mut summaries = Vec::new();
+    let mut tools = Vec::new();
+    let mut unknown = Vec::new();
+    for event in &received {
+        match &event.response {
+            R::UserMessage { text, .. } => user.push(text.as_str()),
+            R::TextDelta { text } => {
+                assert_eq!(event.turn.as_deref(), Some("turn"));
+                assert_eq!(event.item.as_deref(), Some("msg"));
+                answers.push(text.as_str());
+            }
+            R::ThinkingDelta { text, kind, .. } => {
+                assert_eq!(kind, "summary");
+                assert_eq!(event.turn.as_deref(), Some("earlier"));
+                summaries.push(text.as_str());
+            }
+            R::ToolCall { id, name, input: Some(input), .. } => {
+                assert_eq!(name, "commandExecution");
+                assert_eq!(event.item.as_ref(), Some(id));
+                assert_eq!(serde_json::to_value(input).unwrap(), json!({"command":"echo ok"}));
+                tools.push(("call", id.as_str()));
+            }
+            R::ToolResult { id, output: Some(output), is_error: false, .. } => {
+                assert_eq!(event.item.as_ref(), Some(id));
+                assert_eq!(serde_json::to_value(output).unwrap(), "ok");
+                tools.push(("result", id.as_str()));
+            }
+            R::Native { name, data } => {
+                assert_eq!(serde_json::to_value(data).unwrap()["future"]["shape"], true);
+                unknown.push(name.as_str());
+            }
+            R::TurnTerminal { .. } | R::TurnStarted { .. } | R::SessionStarted { .. } => {}
+            _ => panic!("unexpected event: {}", serde_json::to_string(event).unwrap()),
+        }
+    }
+    assert_eq!(user, ["begin"], "overlap between resume history and live items");
+    assert_eq!(answers, ["first", "second"]);
+    assert_eq!(tools, [("call", "tool"), ("result", "tool")]);
+    assert_eq!(unknown, ["item/future"]);
+    assert_eq!(summaries, ["earlier thought"]);
     let transcript = serde_json::to_string(&received).unwrap();
     assert!(!transcript.contains("APPROVAL PAYLOAD") && !transcript.contains("CHILD SECRET"));
     assert!(!transcript.contains("SYSTEM INSTRUCTIONS"));
@@ -174,6 +192,7 @@ async fn codex_stops_an_unresponsive_app_server_within_the_deadline() {
         .start(
             "mock".into(),
             temp.path().display().to_string(),
+            None,
             None,
             None,
             None,

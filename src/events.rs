@@ -5,20 +5,58 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use futures::{StreamExt, stream::BoxStream};
-use plexus::Json;
-use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::{DispatchError, dispatch::AgentItem};
+use crate::{
+    DispatchError,
+    dispatch::{AgentItem, AgentResponse},
+    terminal::Status,
+};
+
+/// Provider source identity, independent of the offset assigned by Dispatch.
+#[derive(Default, Clone)]
+pub(crate) struct Source {
+    pub turn: Option<String>,
+    pub actor: Option<String>,
+    pub item: Option<String>,
+}
+
+impl Source {
+    pub fn turn(id: &str) -> Self {
+        Self { turn: Some(id.into()), ..Self::default() }
+    }
+
+    pub fn item(&self, id: &str) -> Self {
+        Self { item: Some(id.into()), ..self.clone() }
+    }
+
+    #[cfg(unix)]
+    fn malformed(&self, log: &EventLog, reason: &str) {
+        self.emit(log, AgentResponse::Gap { reason: reason.into(), from: None, to: None, dropped: Some(1) });
+    }
+
+    pub fn emit(&self, log: &EventLog, response: AgentResponse) {
+        log.append(&mut log.state.lock().unwrap(), self, response)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) mod claude;
+#[cfg(unix)]
+pub(crate) mod codex;
+#[cfg(unix)]
+mod public;
 
 const BYTE_LIMIT: usize = 512 * 1024;
 
 pub(crate) struct EventLog {
-    pub(crate) checkpoint: std::sync::OnceLock<(std::path::PathBuf,crate::saved::Saved)>,
+    pub(crate) checkpoint: std::sync::OnceLock<(std::path::PathBuf, crate::saved::Saved)>,
     session: String,
     agent: String,
     state: Mutex<State>,
     changed: watch::Sender<()>,
+    #[cfg(unix)]
+    secrets: std::sync::OnceLock<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -26,6 +64,7 @@ struct State {
     records: VecDeque<(usize, Arc<AgentItem>)>,
     bytes: usize,
     last: u64,
+    active_turn: Option<String>,
     closed: bool,
 }
 
@@ -37,57 +76,151 @@ impl EventLog {
             agent: agent.into(),
             state: Mutex::default(),
             changed: watch::channel(()).0,
+            #[cfg(unix)]
+            secrets: Default::default(),
         })
     }
 
-    pub(crate) fn resume_id(&self) -> Option<&str> {
-        self.checkpoint.get().map(|(_,s)| s.native.as_str()).filter(|id| !id.is_empty())
+    // Guard against a provider echoing a configured credential (including
+    // the per-launch collector bearer) in an otherwise public field.
+    #[cfg(unix)]
+    pub(crate) fn protect(&self, spec: &crate::terminal::Spec) {
+        self.secrets.get_or_init(|| {
+            spec.env
+                .iter()
+                .filter(|(key, value)| public::credential(key) && !value.is_empty())
+                .map(|(_, value)| {
+                    let escaped = serde_json::to_string(value).unwrap();
+                    // A one-character setting should not match every offset.
+                    if value.len() < 4 { escaped } else { escaped[1..escaped.len() - 1].to_owned() }
+                })
+                .collect()
+        });
     }
 
-    pub(crate) fn remember(&self, id:&str) {
-        if let Some((dir,s)) = self.checkpoint.get() {
-            if s.save(dir,id).is_err() {
-                self.push("gap", json!({"reason":"Could not save session for resume"}));
-            }
+    #[cfg(unix)]
+    fn sensitive(&self, wire: &str) -> bool {
+        self.secrets.get().is_some_and(|secrets| secrets.iter().any(|s| wire.contains(s)))
+    }
+
+    pub(crate) fn resume_id(&self) -> Option<&str> {
+        self.checkpoint.get().map(|(_, s)| s.native.as_str()).filter(|id| !id.is_empty())
+    }
+
+    pub(crate) fn remember(&self, id: &str) {
+        if let Some((dir, s)) = self.checkpoint.get()
+            && s.save(dir, id).is_err()
+        {
+            self.gap("Could not save session for resume", None);
         }
     }
 
-    fn item(&self, offset: u64, kind: &str, data: Json) -> AgentItem {
+    pub(crate) fn start_session(&self, model: Option<String>, permission_mode: Option<String>) {
+        Source::default().emit(
+            self,
+            AgentResponse::SessionStarted {
+                session: self.session.clone(),
+                model,
+                harness_version: None,
+                permission_mode,
+            },
+        );
+    }
+
+    /// Close atomically with the terminal status. A collector racing the
+    /// exit callback must never append after run.ended.
+    pub(crate) fn end_run(&self, status: Status) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(turn) = state.active_turn.take() {
+            self.append(
+                &mut state,
+                &Source::turn(&turn),
+                AgentResponse::TurnTerminal {
+                    status: "interrupted".into(),
+                    detail: Some("Agent process exited".into()),
+                    thread_disposition: Some("broken".into()),
+                    stopped_by: None,
+                },
+            );
+        }
+        let (exit_code, signal) = match status {
+            Status::Ended { code, signal } => (code, signal),
+            Status::Running => (None, None),
+        };
+        self.append(
+            &mut state,
+            &Source::default(),
+            AgentResponse::RunEnded {
+                run: self.session.clone(),
+                reason: "process_exited".into(),
+                exit_code,
+                signal,
+            },
+        );
+        state.closed = true;
+    }
+
+    pub(crate) fn gap(&self, reason: &str, dropped: Option<u64>) {
+        Source::default().emit(self, AgentResponse::Gap { reason: reason.into(), from: None, to: None, dropped });
+    }
+
+    fn item(&self, offset: u64, source: &Source, response: AgentResponse) -> AgentItem {
         AgentItem {
             session: self.session.clone(),
             offset,
             time: crate::now_ms(),
             agent: self.agent.clone(),
-            kind: kind.into(),
-            data,
+            turn: source.turn.clone(),
+            actor: source.actor.clone(),
+            item: source.item.clone(),
+            response,
         }
     }
 
-    pub(crate) fn push(&self, kind: &str, data: Value) {
-        let payload = data.to_string();
-        // All keys, the fixed punctuation, and the two decimal u64 fields
-        // fit in 128 bytes. Session, agent and kind are internal ASCII tags.
-        let overhead = 128 + self.session.len() + self.agent.len() + kind.len();
-        let (kind, payload) = if payload.len().saturating_add(overhead) > BYTE_LIMIT {
-            (
-                "gap",
-                json!({"dropped":1,"reason":"item exceeds log byte limit"}).to_string(),
-            )
-        } else {
-            (kind, payload)
-        };
-        let size = 128 + self.session.len() + self.agent.len() + kind.len() + payload.len();
-        let mut state = self.state.lock().unwrap();
+    fn append(&self, state: &mut State, source: &Source, response: AgentResponse) {
         if state.closed {
             return;
         }
+        if source.actor.is_none() {
+            match response {
+                AgentResponse::TurnStarted { .. } => state.active_turn.clone_from(&source.turn),
+                AgentResponse::TurnTerminal { .. } | AgentResponse::TurnParked { .. }
+                    if state.active_turn == source.turn =>
+                {
+                    state.active_turn = None
+                }
+                _ => {}
+            }
+        }
         state.last += 1;
-        let item = Arc::new(self.item(state.last, kind, Json(payload)));
+        let offset = state.last;
+        let mut item = self.item(offset, source, response);
+        // Charge the complete wire representation, including escaped text,
+        // optional identity fields, and arbitrary JSON inside tool/native items.
+        let wire = serde_json::to_string(&item).unwrap();
+        let mut size = wire.len();
+        #[cfg(unix)]
+        let sensitive = self.sensitive(&wire);
+        #[cfg(not(unix))]
+        let sensitive = false;
+        if size > BYTE_LIMIT || sensitive {
+            item = self.item(
+                offset,
+                &Source::default(),
+                AgentResponse::Gap {
+                    reason: if sensitive { "credential removed" } else { "item exceeds log byte limit" }.into(),
+                    from: Some(offset),
+                    to: Some(offset),
+                    dropped: Some(1),
+                },
+            );
+            size = serde_json::to_vec(&item).unwrap().len();
+        }
         while state.bytes + size > BYTE_LIMIT {
             let (old, _) = state.records.pop_front().unwrap();
             state.bytes -= old;
         }
-        state.records.push_back((size, item));
+        state.records.push_back((size, Arc::new(item)));
         state.bytes += size;
         self.changed.send_replace(());
     }
@@ -97,28 +230,30 @@ impl EventLog {
         self.changed.send_replace(());
     }
 
-    pub(crate) fn read(
-        self: Arc<Self>,
-        after: u64,
-    ) -> Result<BoxStream<'static, AgentItem>, DispatchError> {
+    pub(crate) fn read(self: Arc<Self>, after: u64) -> Result<BoxStream<'static, AgentItem>, DispatchError> {
         let changed = self.changed.subscribe();
         if after > self.state.lock().unwrap().last {
-            return Err(DispatchError::Failed(
-                "offset is past the end of the agent log".into(),
-            ));
+            return Err(DispatchError::Failed("offset is past the end of the agent log".into()));
         }
         Ok(futures::stream::unfold((self, after, changed), |(log, after, mut changed)| async move {
             loop {
                 let item = {
                     let state = log.state.lock().unwrap();
                     if after == state.last {
-                        if state.closed { return None; }
+                        if state.closed {
+                            return None;
+                        }
                         None
                     } else {
                         let first = state.last - state.records.len() as u64 + 1;
                         if after + 1 < first {
-                            let gap = json!({"from":after + 1, "to":first - 1, "dropped":first - 1 - after});
-                            Some(Arc::new(log.item(first - 1, "gap", Json(gap.to_string()))))
+                            let gap = AgentResponse::Gap {
+                                reason: "agent log prefix evicted".into(),
+                                from: Some(after + 1),
+                                to: Some(first - 1),
+                                dropped: Some(first - 1 - after),
+                            };
+                            Some(Arc::new(log.item(first - 1, &Source::default(), gap)))
                         } else {
                             Some(state.records[(after + 1 - first) as usize].1.clone())
                         }
@@ -129,14 +264,21 @@ impl EventLog {
                 }
                 changed.changed().await.ok()?;
             }
-        }).boxed())
+        })
+        .boxed())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plexus::Json;
+    use serde_json::json;
     use std::time::Duration;
+
+    fn text(log: &EventLog, value: impl Into<String>) {
+        Source::default().emit(log, AgentResponse::TextDelta { text: value.into() });
+    }
 
     #[tokio::test]
     async fn lone_item_wakes_live_readers_and_reconnect_is_exclusive() {
@@ -146,30 +288,32 @@ mod tests {
         // Poll the reader first, with no event to wake it yet.
         let mut first = Box::pin(live.next());
         assert!(futures::poll!(&mut first).is_pending());
-        log.push("unknown", raw.clone());
-        let item = tokio::time::timeout(Duration::from_secs(1), first)
-            .await
-            .unwrap()
-            .unwrap();
+        Source::turn("t")
+            .item("i")
+            .emit(&log, AgentResponse::Native { name: "future".into(), data: Json(raw.to_string()) });
+        let item = tokio::time::timeout(Duration::from_secs(1), first).await.unwrap().unwrap();
         assert_eq!(item.offset, 1);
-        assert_eq!(item.kind, "unknown");
-        assert_eq!(serde_json::to_value(&item).unwrap()["data"], raw);
-        assert_eq!(
-            (item.session.as_str(), item.agent.as_str()),
-            ("42", "claude")
-        );
+        assert_eq!(item.turn.as_deref(), Some("t"));
+        assert_eq!(item.item.as_deref(), Some("i"));
+        let AgentResponse::Native { name, data } = item.response else { panic!() };
+        assert_eq!(name, "future");
+        assert_eq!(serde_json::to_value(data).unwrap(), raw);
+        assert_eq!((item.session.as_str(), item.agent.as_str()), ("42", "claude"));
         assert!(item.time > 0);
         drop(live);
-        log.push("text", json!("two"));
-        log.push("tool", json!("three"));
+        text(&log, "two");
+        text(&log, "three");
         log.close();
         let replay: Vec<_> = log.clone().read(item.offset).unwrap().collect().await;
         assert_eq!(
             replay
                 .iter()
-                .map(|e| (e.offset, e.kind.as_str()))
+                .map(|e| match &e.response {
+                    AgentResponse::TextDelta { text } => (e.offset, text.as_str()),
+                    _ => panic!(),
+                })
                 .collect::<Vec<_>>(),
-            [(2, "text"), (3, "tool")]
+            [(2, "two"), (3, "three")]
         );
         assert!(log.clone().read(3).unwrap().next().await.is_none());
         assert!(log.read(4).is_err());
@@ -184,7 +328,7 @@ mod tests {
             Duration::from_secs(5),
             tokio::task::spawn_blocking(move || {
                 for seq in 1..=80 {
-                    producer.push("text", json!({"seq":seq, "delta":"x".repeat(16384)}));
+                    text(&producer, format!("{seq}{}", "x".repeat(16384)));
                 }
                 producer.close();
             }),
@@ -194,27 +338,27 @@ mod tests {
         .unwrap();
         {
             let state = log.state.lock().unwrap();
-            let wire_bytes: usize = state
-                .records
-                .iter()
-                .map(|(_, i)| serde_json::to_vec(&**i).unwrap().len())
-                .sum();
+            let wire_bytes: usize =
+                state.records.iter().map(|(_, i)| serde_json::to_vec(&**i).unwrap().len()).sum();
             assert!(wire_bytes <= state.bytes && state.bytes <= BYTE_LIMIT);
         }
         let gap = stalled.next().await.unwrap();
         let lost = gap.offset;
         assert!(lost > 0 && lost < 80);
-        assert_eq!(gap.kind, "gap");
-        assert_eq!(
-            serde_json::to_value(gap).unwrap()["data"],
-            json!({"from":1,"to":lost,"dropped":lost})
-        );
+        assert!(matches!(gap.response, AgentResponse::Gap {
+            from: Some(1), to: Some(end), dropped: Some(count), ..
+        } if end == lost && count == lost));
         let mut reconnected = log.read(lost).unwrap();
         for seq in lost + 1..=80 {
             let kept = stalled.next().await.unwrap();
             assert_eq!(kept.offset, seq);
-            assert_eq!(serde_json::to_value(&kept).unwrap()["data"]["seq"], seq);
-            assert_eq!(kept.data, reconnected.next().await.unwrap().data);
+            assert!(
+                matches!(&kept.response, AgentResponse::TextDelta {text} if text.starts_with(&seq.to_string()))
+            );
+            assert_eq!(
+                serde_json::to_value(kept).unwrap(),
+                serde_json::to_value(reconnected.next().await.unwrap()).unwrap()
+            );
         }
         assert!(stalled.next().await.is_none());
         assert!(reconnected.next().await.is_none());
@@ -223,13 +367,16 @@ mod tests {
     #[tokio::test]
     async fn oversized_item_keeps_its_offset_as_a_gap() {
         let log = EventLog::new("2", "codex");
-        log.push("text", json!("x".repeat(BYTE_LIMIT)));
-        log.push("text", json!("kept"));
+        text(&log, "x".repeat(BYTE_LIMIT));
+        text(&log, "kept");
         log.close();
         let mut reader = log.read(0).unwrap();
         let first = reader.next().await.unwrap();
-        assert_eq!((first.kind.as_str(), first.offset), ("gap", 1));
-        assert_eq!(serde_json::to_value(first).unwrap()["data"]["dropped"], 1);
+        assert_eq!(first.offset, 1);
+        assert!(matches!(first.response, AgentResponse::Gap { from: Some(1), to: Some(1), dropped: Some(1), .. }));
         assert_eq!(reader.next().await.unwrap().offset, 2);
     }
 }
+
+#[cfg(all(test, unix))]
+mod adapter_tests;

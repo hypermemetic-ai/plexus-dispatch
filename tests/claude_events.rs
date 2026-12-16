@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use plexus::PeerInterface;
-use plexus_dispatch::dispatch::{AgentItem, Session};
+use plexus_dispatch::dispatch::{AgentItem, AgentResponse as R, Session};
 use plexus_dispatch::terminal::pty::Pty;
 use plexus_dispatch::{Dispatch, Programs};
 use serde_json::{Value, json};
@@ -34,7 +34,7 @@ impl Fixture {
         Self { files, dispatch: Dispatch::new(Box::new(Pty), Programs::load(&config).unwrap()) }
     }
     async fn start(&self, kind: &str) -> Session {
-        self.dispatch.start(kind.into(), self.files.path().to_string_lossy().into_owned(), None, None, None).await.unwrap()
+        self.dispatch.start(kind.into(), self.files.path().to_string_lossy().into_owned(), None, None, None, None).await.unwrap()
     }
     fn write(&self, id: &str, text: &str) {
         self.dispatch.write(id.into(), text.as_bytes().to_vec()).unwrap();
@@ -52,7 +52,14 @@ impl Fixture {
 async fn next(stream: &mut (impl Stream<Item = AgentItem> + Unpin)) -> AgentItem {
     tokio::time::timeout(Duration::from_secs(12), stream.next()).await.expect("next item").expect("open stream")
 }
-fn data(item: &AgentItem) -> Value { serde_json::from_str(&item.data.0).unwrap() }
+fn response(item: &AgentItem, kind: &str) -> Value {
+    let value = serde_json::to_value(item).unwrap();
+    assert!(!value.to_string().contains("PRIVATE-"));
+    assert!(!value.to_string().contains("considering"));
+    let decoded: AgentItem = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+    value["response"].get(kind).unwrap_or_else(|| panic!("expected {kind}, got {value}")).clone()
+}
 
 #[tokio::test]
 async fn generated_dispatch_client_resumes_a_cancelled_stream() {
@@ -72,27 +79,36 @@ async fn generated_dispatch_client_resumes_a_cancelled_stream() {
 
     let client = Dispatch::client(conn);
     let cwd = f.files.path().to_string_lossy().into_owned();
-    let session = client.start("pipe".into(), cwd, None, None, None).await.unwrap();
+    let session = client.start("pipe".into(), cwd, None, None, None, None).await.unwrap();
     let id = session.id;
     let mut stream = client.events(id.clone(), None).unwrap().map(Result::unwrap);
     let written = client.write(id.clone(), b"one\n".to_vec()).await.unwrap();
     assert_eq!(written, 4);
+    let started = next(&mut stream).await;
+    assert_eq!(response(&started, "session.started")["session"], id);
     let first = next(&mut stream).await;
-    assert_eq!(first.kind, "user");
+    assert_eq!(response(&first, "user.message")["text"], "one");
     drop(stream);
 
     let mut resumed = client.events(id.clone(), Some(first.offset)).unwrap().map(Result::unwrap);
-    let mut text = String::new();
-    for (n, kind) in ["turn-start", "text", "text", "turn-end"].into_iter().enumerate() {
+    let mut identity = None;
+    for (n, kind) in ["turn.started", "text.delta", "message", "turn.terminal"].into_iter().enumerate() {
         let item = next(&mut resumed).await;
         assert_eq!(item.session, id);
+        assert_eq!(item.turn, first.turn);
         assert_eq!(item.offset, first.offset + n as u64 + 1);
-        assert_eq!(item.kind, kind);
-        if kind == "text" { text.push_str(data(&item)["event"]["delta"]["text"].as_str().unwrap()); }
+        let data = response(&item, kind);
+        if matches!(kind, "text.delta" | "message") {
+            assert_eq!(data["text"], "one");
+            assert_eq!(identity.get_or_insert_with(|| item.item.clone().unwrap()), item.item.as_ref().unwrap());
+        }
     }
-    assert_eq!(text, "one");
-    assert!(!client.stop(id).await.unwrap().alive);
+    assert!(!client.stop(id.clone()).await.unwrap().alive);
+    response(&next(&mut resumed).await, "run.ended");
     assert!(tokio::time::timeout(Duration::from_secs(5), resumed.next()).await.unwrap().is_none());
+    // An invalid cursor is an error in the generated stream, never a raw null.
+    let mut invalid = client.events(id, Some(u64::MAX)).unwrap();
+    assert!(invalid.next().await.unwrap().is_err());
 }
 
 #[tokio::test]
@@ -102,33 +118,59 @@ async fn claude_live_screen_tool_and_offset_replay() {
     f.screen_shows(&id, "observer ready").await;
     let mut stream = Box::pin(f.dispatch.events(id.clone(), None).unwrap());
     f.write(&id, "ask\r");
-    for (offset, kind) in [(1, "user"), (2, "turn-start"), (3, "text")] {
+    for (offset, kind) in ["session.started", "user.message", "turn.started", "text.delta"].into_iter().enumerate()
+    {
         let item = next(&mut stream).await;
-        assert_eq!((item.offset, item.kind.as_str(), item.session.as_str(), item.agent.as_str()), (offset, kind, id.as_str(), "claude"));
-        assert!(!item.data.0.contains("PRIVATE-"));
-        if kind == "text" { assert_eq!(data(&item)["chunk"]["text"], "first word"); }
+        assert_eq!(
+            (item.offset, item.session.as_str(), item.agent.as_str()),
+            (offset as u64 + 1, id.as_str(), "claude")
+        );
+        let data = response(&item, kind);
+        if offset > 0 {
+            assert_eq!(item.turn.as_deref(), Some("turn-1"));
+        }
+        if kind == "text.delta" {
+            assert_eq!(data["text"], "first word");
+        }
     }
     f.screen_shows(&id, "first word").await;
     assert!(!f.dispatch.screen(id.clone()).unwrap().text.contains("last word"));
     drop(stream);
     f.write(&id, "continue\r");
     f.screen_shows(&id, "last word").await;
-    let mut resumed = Box::pin(f.dispatch.events(id.clone(), Some(3)).unwrap());
+    let mut resumed = Box::pin(f.dispatch.events(id.clone(), Some(4)).unwrap());
     let mut tail = Vec::new();
-    for kind in ["thinking", "tool", "tool", "tool", "unknown", "text", "tool", "turn-end"] {
+    for kind in [
+        "thinking.delta",
+        "tool.call",
+        "tool.call",
+        "tool.call",
+        "tool.call",
+        "native",
+        "text.delta",
+        "tool.result",
+        "turn.terminal",
+    ] {
         let item = next(&mut resumed).await;
-        assert_eq!(item.offset as usize, 4 + tail.len());
-        assert_eq!(item.kind, kind);
-        assert!(!item.data.0.contains("PRIVATE-"));
-        tail.push(data(&item));
+        assert_eq!(item.offset as usize, 5 + tail.len());
+        assert_eq!(item.turn.as_deref(), Some("turn-1"));
+        if matches!(kind, "tool.call" | "tool.result") {
+            assert_eq!(item.item.as_deref(), Some("tool-1"));
+        }
+        tail.push(response(&item, kind));
     }
-    assert_eq!(tail[1]["chunk"]["name"], "Bash");
-    assert_eq!(tail[2]["chunk"]["json"], "{\"command\":");
-    assert_eq!(tail[3]["chunk"]["json"], "\"echo demo\"}");
-    assert_eq!(tail[4]["chunk"]["any"], json!([1, 2]));
-    assert_eq!(tail[5]["chunk"]["text"], "last word");
-    assert_eq!(tail[6]["tool_response"]["stdout"], "demo");
+    assert_eq!(tail[0]["kind"], "activity");
+    assert_eq!(tail[0]["text"], "");
+    assert_eq!(tail[1]["name"], "Bash");
+    assert_eq!(tail[2]["delta"], "{\"command\":");
+    assert_eq!(tail[3]["delta"], "\"echo demo\"}");
+    assert_eq!(tail[4]["input"], json!({"command":"echo demo"}));
+    assert_eq!(tail[5]["name"], "future-shape");
+    assert_eq!(tail[5]["data"]["any"], json!([1, 2]));
+    assert_eq!(tail[6]["text"], "last word");
+    assert_eq!(tail[7]["output"]["stdout"], "demo");
     f.dispatch.stop(id.clone()).await.unwrap();
+    response(&next(&mut resumed).await, "run.ended");
     assert!(resumed.next().await.is_none());
 }
 
@@ -142,14 +184,13 @@ async fn missing_collector_reports_loss_while_screen_continues() {
     let screen = f.dispatch.screen(id.clone()).unwrap().text;
     assert!(!screen.contains("receiver gone"));
     let mut stream = Box::pin(f.dispatch.events(id.clone(), None).unwrap());
+    response(&next(&mut stream).await, "session.started");
     let gap = next(&mut stream).await;
-    assert_eq!(gap.kind, "gap");
-    assert!(data(&gap)["reason"].as_str().unwrap().contains("not checked in"));
+    assert!(response(&gap, "gap")["reason"].as_str().unwrap().contains("not checked in"));
     // A heartbeat reports the exact loss after recovery, without a new turn.
     f.write(&id, "restore\r");
     let gap = next(&mut stream).await;
-    assert_eq!(gap.kind, "gap");
-    assert_eq!(data(&gap)["dropped"], 11);
+    assert_eq!(response(&gap, "gap")["dropped"], 11);
     f.dispatch.stop(id).await.unwrap();
 }
 
@@ -162,27 +203,36 @@ async fn check_two_turns(kind: &str) {
     let f = Fixture::new();
     let s = f.start(kind).await;
     let mut stream = Box::pin(f.dispatch.events(s.id.clone(), None).unwrap());
-    let mut sid = None;
+    response(&next(&mut stream).await, "session.started");
+    let mut previous = None;
     for (prompt, answer) in [("one", "one"), ("two", "onetwo")] {
         f.write(&s.id, prompt);
         f.write(&s.id, "\r\n");
+        let user = next(&mut stream).await;
+        assert_eq!(response(&user, "user.message")["text"], prompt);
+        assert!(user.turn.is_some());
+        assert_ne!(previous, user.turn);
+        previous = user.turn.clone();
+        response(&next(&mut stream).await, "turn.started");
         let mut text = String::new();
-        for kind in ["user", "turn-start", "text", "text", "turn-end"] {
+        let mut identity = None;
+        loop {
             let item = next(&mut stream).await;
-            assert_eq!(item.kind, kind);
-            let raw = data(&item);
-            assert!(!item.data.0.contains("PRIVATE-"));
-            if kind == "user" { assert_eq!(raw["message"]["content"][0]["text"], prompt); }
-            else {
-                let actual = raw["session_id"].as_str().unwrap();
-                assert_eq!(sid.get_or_insert_with(|| actual.to_string()), actual);
+            assert_eq!(item.turn, user.turn);
+            assert!(item.item.is_some());
+            assert_eq!(identity.get_or_insert_with(|| item.item.clone().unwrap()), item.item.as_ref().unwrap());
+            if matches!(item.response, R::Message { .. }) {
+                assert_eq!(response(&item, "message")["text"], answer);
+                break;
             }
-            if kind == "text" { text.push_str(raw["event"]["delta"]["text"].as_str().unwrap()); }
+            text.push_str(response(&item, "text.delta")["text"].as_str().unwrap());
         }
         assert_eq!(text, answer);
+        assert_eq!(response(&next(&mut stream).await, "turn.terminal")["status"], "completed");
     }
     assert!(!s.screen);
     f.dispatch.stop(s.id.clone()).await.unwrap();
+    response(&next(&mut stream).await, "run.ended");
     assert!(stream.next().await.is_none());
 }
 
