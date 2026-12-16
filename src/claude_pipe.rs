@@ -1,5 +1,4 @@
-//! The screenless Claude mode accepts input via dispatch.write and dispatch.type.
-//! Each submitted line becomes one user message on the same process's stdin.
+//! Structured prompts preserve whitespace. Terminal input is line-oriented.
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, Stdio};
@@ -9,13 +8,19 @@ use futures::{StreamExt, channel::oneshot};
 use serde_json::{Value, json};
 
 use crate::events::{EventLog, claude::ClaudeEvents};
+use crate::dispatch::AgentInput;
 use crate::terminal::{Event, Events, Size, Snapshot, Spec, Status, Terminal, pty::end_all};
 
 const MAX_LINE: usize = 1024 * 1024;
 
+enum Input {
+    Keys(Vec<u8>),
+    Action(AgentInput),
+}
+
 struct State {
     status: Status,
-    input: Option<mpsc::SyncSender<Vec<u8>>>,
+    input: Option<mpsc::SyncSender<Input>>,
     on_exit: Vec<Box<dyn FnOnce() + Send>>,
 }
 struct Pipe {
@@ -86,16 +91,41 @@ pub(crate) fn headless(spec: Spec, log: Arc<EventLog>) -> io::Result<Box<dyn Ter
     Ok(Box::new(Pipe { pid, size: spec.size, state }))
 }
 
+fn write_message(stdin: &mut impl Write, events: &Mutex<ClaudeEvents>, log: &EventLog, prompt: &str) -> io::Result<()> {
+    let item = json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":prompt}]}});
+    serde_json::to_writer(&mut *stdin, &item)?;
+    // Reserve the turn before Claude can see the line terminator.
+    // Never hold the collector mutex while writing to the pipe.
+    events.lock().unwrap().submit(log, prompt);
+    stdin.write_all(b"\n")?;
+    stdin.flush()
+}
+
 fn write_lines(
     mut stdin: impl Write,
-    rx: mpsc::Receiver<Vec<u8>>,
+    rx: mpsc::Receiver<Input>,
     log: &EventLog,
     events: &Mutex<ClaudeEvents>,
 ) -> io::Result<()> {
     let mut line = Vec::new();
     let mut cr = false;
     let mut overflow = false;
-    for bytes in rx {
+    for input in rx {
+        let bytes = match input {
+            Input::Keys(bytes) => bytes,
+            Input::Action(AgentInput::Prompt(prompt)) => {
+                write_message(&mut stdin, events, log, &prompt)?;
+                continue;
+            }
+            Input::Action(AgentInput::Interrupt) => {
+                let item = json!({"type":"control_request","request_id":super::session_id()?,
+                    "request":{"subtype":"interrupt"}});
+                serde_json::to_writer(&mut stdin, &item)?;
+                stdin.write_all(b"\n")?;
+                stdin.flush()?;
+                continue;
+            }
+        };
         for b in bytes {
             if b == b'\n' && cr { cr = false; continue }
             cr = b == b'\r';
@@ -105,13 +135,7 @@ fn write_lines(
                         log.gap("input line exceeds 1 MiB", Some(1));
                     } else if !line.is_empty() {
                         let prompt = String::from_utf8_lossy(&line);
-                        let item = json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":prompt}]}});
-                        serde_json::to_writer(&mut stdin, &item)?;
-                        // Reserve the turn before Claude can see the line terminator.
-                        // Never hold the collector mutex while writing to the pipe.
-                        events.lock().unwrap().submit(log, &prompt);
-                        stdin.write_all(b"\n")?;
-                        stdin.flush()?;
+                        write_message(&mut stdin, events, log, &prompt)?;
                     }
                     line.clear();
                     overflow = false;
@@ -159,6 +183,14 @@ fn read_lines(mut reader: impl BufRead, log: &EventLog, events: &Mutex<ClaudeEve
 }
 
 impl Pipe {
+    fn enqueue(&self, input: Input) -> io::Result<()> {
+        self.state.lock().unwrap().input.as_ref().ok_or(io::ErrorKind::BrokenPipe)?.try_send(input)
+            .map_err(|e| match e {
+                mpsc::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
+                mpsc::TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe.into(),
+            })
+    }
+
     fn exit(&self) -> oneshot::Receiver<Status> {
         let (tx, rx) = oneshot::channel();
         let state = self.state.clone();
@@ -185,11 +217,10 @@ impl Terminal for Pipe {
     }
     fn write(&self, bytes: Vec<u8>) -> io::Result<()> {
         if bytes.len() > MAX_LINE { return Err(io::Error::other("input exceeds 1 MiB")) }
-        self.state.lock().unwrap().input.as_ref().ok_or(io::ErrorKind::BrokenPipe)?.try_send(bytes)
-            .map_err(|e| match e {
-                mpsc::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
-                mpsc::TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe.into(),
-            })
+        self.enqueue(Input::Keys(bytes))
+    }
+    fn agent_input(&self, action: AgentInput) -> io::Result<()> {
+        self.enqueue(Input::Action(action))
     }
     fn resize(&self, _: Size) -> io::Result<()> { Err(io::Error::other("session has no screen")) }
     fn stop(&self) -> oneshot::Receiver<Status> {

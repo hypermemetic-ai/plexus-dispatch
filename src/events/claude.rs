@@ -161,6 +161,7 @@ impl ClaudeEvents {
         }
         Source::turn(&turn).item("prompt").emit(log, R::UserMessage { text: text(prompt), by: None });
         self.queued.push_back(turn);
+        self.start(log, &mut Source::default());
     }
 
     fn start(&mut self, log: &EventLog, source: &mut Source) {

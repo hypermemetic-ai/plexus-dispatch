@@ -233,7 +233,7 @@ fn builtin_commands(p: &AgentProgram, commands: &mut Commands) {
                 add(
                     commands,
                     "/goal",
-                    "Show the goal, set one with /goal <text>, or use /goal pause, /goal resume or /goal clear.",
+                    "Open the goal picker. Codex may ask for a model for persistent mode.",
                     "command",
                 );
             }

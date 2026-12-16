@@ -100,6 +100,10 @@ pub trait Terminal: Send + Sync {
     fn watch(&self, after: Option<u64>) -> (Option<Snapshot>, Events);
     /// Send bytes to the program, as typed.
     fn write(&self, bytes: Vec<u8>) -> io::Result<()>;
+    /// Screenless adapters use framed messages and their own turn controls.
+    fn agent_input(&self, _: crate::dispatch::AgentInput) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     fn resize(&self, size: Size) -> io::Result<()>;
     /// End the program and everything in its process group and session,
     /// and free the terminal. Answers once it has ended.

@@ -21,21 +21,25 @@ fn mount(
 }
 ```
 
-`dispatch.start` returns a session. Use its ID to subscribe to
-`dispatch.events` and send input with `dispatch.write`. A write acknowledges
-the accepted byte count. The reply arrives on the event stream. To reconnect,
-pass the last applied event offset as `after`.
+Use `dispatch.catalog` to load choices for an agent and a project.
+`dispatch.start` returns a session. Subscribe to `dispatch.events` and
+use `dispatch.send` for prompts and interrupts. The reply arrives on
+the event stream. To reconnect, pass the last applied offset as `after`.
+The browser binds the generated `DispatchClient` to the activation hash.
+Upgrade Locus and the browser together when this contract changes.
 
 ## The activation
 
 | method | parameters | answers |
 |---|---|---|
-| `start` | `kind` (machine-listed program name), `cwd` (machine-listed folder), `name?`, `cols?` (120), `rows?` (40) | `session` |
+| `catalog` | `kind`, `cwd` | models, efforts, modes and commands visible to a writer |
+| `start` | `kind` (listed program), `cwd` (listed folder), `name?`, `cols?` (120), `rows?` (40), `options?` | `session` |
 | `sessions` | | every `session`, running or ended, oldest first |
 | `screen` | `id` | `snapshot`: the screen now (an ended session's last one) |
 | `watch` | `id`, `after?` | the screen now or events after an offset, then live output, resizes and exit |
 | `events` | `id`, `after?` | replay structured items after the offset and follow until the session ends |
-| `write` | `id`, `keys` (bytes) | number of bytes accepted |
+| `send` | `id`, `action` (`Prompt` or `Interrupt`) | acceptance of one structured action |
+| `write` | `id`, `keys` (bytes) | number of terminal bytes accepted |
 | `attach` | `id`, `image` (PNG, JPEG, GIF or WebP bytes) | path to the image for the lifetime of the session |
 | `type` | `id`, and bytes streamed in (`Input<Bytes>`) | how many bytes went in, when the input ends |
 | `resize` | `id`, `cols`, `rows` | `session` |
@@ -43,7 +47,8 @@ pass the last applied event offset as `after`.
 
 - **session**: `id`, `name`, `kind`, `cwd`, `started` (ms since the epoch),
   `cols`, `rows`, `alive`, `exit-code` or `signal` once ended, `pid` (also
-  its process group and session), optional structured `agent`, and `screen`
+  its process group and session), optional structured `agent` and launch
+  `options`, and `screen`
   (whether the session has a PTY).
 - **snapshot**: `offset` (last output or resize drawn), `cols`, `rows`, `cursor-row`, `cursor-col` (zero-based),
   `cursor-hidden`, `alternate` (on the alternate screen), `title`, `ansi`
@@ -101,22 +106,84 @@ arguments, environment values, generic commands and session history.
 Callers must check read and write access before returning these choices.
 Starting a program still checks its configured name and directory.
 
+The launch list can customize the picker per program. For example, a
+`programs` entry can supply these options alongside its executable.
+
+```json
+{
+  "agent": "codex",
+  "argv": ["/opt/bin/codex"],
+  "models": [{"id": "gpt-5.5", "label": "GPT-5.5", "efforts": ["low", "high"]}],
+  "efforts": ["low"],
+  "commands": [{"name": "/plan"}, {"name": "/status"}],
+  "skills": [{"name": "$audit", "description": "Check the project"}]
+}
+```
+
+Each explicit list replaces the corresponding defaults. An empty list
+disables those suggestions. The top-level `efforts` applies to the default
+model. If absent, it is the intersection of the listed models’ levels.
+Explicitly selected models have their own lists. Without `models` the
+picker uses the Codex model cache where available and otherwise built-in
+provider choices. The provider account determines actual model access.
+Fixed program arguments take precedence. Set `"plan": false` to hide
+the plan mode choice. The catalog itself starts no processes.
+
+By default, the catalog reads public shortcut metadata from the configured
+user and project skill directories and Claude command files. It skips links
+and non-invocable skills. Codex uses `$name` and Claude uses `/name`.
+The picker helps compose a prompt. The CLI interprets the resulting text.
+
+`start` checks the model, effort and mode again, then adds approved arguments
+without a shell. An omitted option leaves the program default in place.
+Claude uses its plan permission mode. Codex uses `/plan` on its first prompt.
+A saved session resumes with its original launch choices.
+
+### Structured input
+
+`send` accepts one prompt of up to 1 MiB, including newlines and tabs,
+or an interrupt for the current turn. A PTY serializes bracketed paste
+and Enter across writers. Screenless Claude receives one stream-JSON
+message per prompt. An interrupt sends Escape or the native interrupt
+request and leaves the session open. `stop` ends the entire session.
+Check `user.message` and the turn outcome for delivery. Commands such
+as `/status` or `/goal` may only open a terminal panel.
+
 ### Structured messages
 
 Each item has `session`, `offset` (starting at 1), `time` (Unix milliseconds),
-`agent`, `kind`, and `data` (native JSON). Save an offset after applying its
+`agent`, optional `turn`, `actor` and `item` identifiers and a tagged
+`response`. Save an offset after applying its
 item. Omitting `after` or supplying zero starts at the beginning. Each reader
 advances independently. A reader behind the 512 KiB per-session budget gets
 a `gap` at the last lost offset, followed by the retained suffix. Oversized
 items and collector failures also produce gaps. Ended sessions replay to EOF.
-The older array form still starts a plain terminal with an empty event stream.
+Plain terminals have an empty structured event stream.
+
+| Family | Response tags |
+| --- | --- |
+| Lifecycle | `session.started`, `run.ended`, `turn.started`, `turn.parked`, `turn.terminal` |
+| Conversation | `user.message`, `text.delta`, `thinking.delta`, `message` |
+| Work | `tool.call`, `tool.result`, `tokens` |
+| Human input | `input.requested`, `input.resolved`, `input.rerouted`, `input.outcome_unknown` |
+| Delegation | `subagent.started`, `subagent.progress`, `subagent.ended`, `task.started`, `task.ended` |
+| Extension | `native` with a name and public JSON data |
+| Codex | `codex.plan`, `codex.diff`, `codex.goal` |
+| Claude | `claude.status`, `claude.rate_limit`, `claude.compact` |
+| Stream loss | `gap` |
+
+The first six rows cover the 22 shared harness kinds. A final message or
+tool snapshot replaces matching deltas. Use source IDs to distinguish
+concurrent actors and turns. `thinking.delta` carries a published plan,
+a summary or an empty activity marker. Private reasoning and control
+requests stay with the agent. Render extension data as untrusted text.
 
 For Claude, Dispatch makes a session UUID, copies the bundled mod into a temporary
 launch directory and checks that copy with the configured CLI's `plugin validate`
 under a temporary home. It passes the validated mod via `--plugin-dir`. Its HTTP receiver uses a
 private Unix socket and a per-launch bearer secret. The mod copies composer
 submissions, streamed response chunks, tool outcomes and turn boundaries. A
-response chunk of unfamiliar shape travels as `unknown`. A Claude engine chunk
+public response of unfamiliar shape can travel as `native`. A Claude engine chunk
 contains an opaque reference whose contents the mod cannot read. The mod takes
 selected fields from hooks that also receive model inputs. A missed heartbeat
 appears as a gap while the screen remains available.
@@ -126,7 +193,7 @@ If validation fails or Dispatch cannot prepare the mod, it starts Claude using n
 mods can list a program with `"screen": false` to select this mode at launch.
 Once an interactive session is running, missing check-ins leave the person in
 that session. To switch, start the configured screenless program. It accepts
-each submitted line through `write` or `type` on the same process across turns.
+`send` on the same process across turns. Raw `write` and `type` split on lines.
 
 For Codex, the TUI joins a session-specific app-server on a Unix socket in a
 0700 directory. The observer retries until the thread has a persisted message.
@@ -169,8 +236,8 @@ axon $A dispatch stop --id 1
 cargo run --example replay -- watch.jsonl                # draw a saved watch as a renderer would
 ```
 
-Text and Enter are best sent apart: sent in one write, an agent's interface
-may take the Enter as part of a paste.
+Use `send` for chat prompts. When using raw terminal input, send text
+and Enter separately so the agent can distinguish Enter from a paste.
 
 ### First run of each agent
 
@@ -211,12 +278,12 @@ Both remember the answer, so the question comes once per folder.
   so the model answers each from the screen as it stands at that byte
   (`terminal/queries.rs`). A renderer that answers queries itself (xterm.js
   does) must not send its answers as typing, or the program reads two.
+
 ## Tests
 
 ```sh
-cargo test --locked --test shell
-cargo test --locked --test claude_events generated_dispatch_client_resumes_a_cancelled_stream
-cargo test --locked --lib terminal::queries::tests
+cargo test --locked
+node --test tests/claude_mod.test.mjs
 ```
 
 The integration tests copy a stand-in into a temporary launch directory

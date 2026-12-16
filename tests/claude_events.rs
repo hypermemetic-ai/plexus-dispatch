@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use plexus::PeerInterface;
-use plexus_dispatch::dispatch::{AgentItem, AgentResponse as R, Session};
+use plexus_dispatch::dispatch::{AgentInput, AgentItem, AgentResponse as R, Session};
 use plexus_dispatch::terminal::pty::Pty;
 use plexus_dispatch::{Dispatch, Programs};
 use serde_json::{Value, json};
@@ -59,6 +59,33 @@ fn response(item: &AgentItem, kind: &str) -> Value {
     let decoded: AgentItem = serde_json::from_value(value.clone()).unwrap();
     assert_eq!(serde_json::to_value(decoded).unwrap(), value);
     value["response"].get(kind).unwrap_or_else(|| panic!("expected {kind}, got {value}")).clone()
+}
+
+#[tokio::test]
+async fn chat_actions_are_writer_only_and_preserve_one_multiline_message() {
+    let f = Fixture::new();
+    let id = f.start("pipe").await.id;
+    let reader = f.dispatch.with_write_access(|| false);
+    for action in [AgentInput::Prompt("blocked".into()), AgentInput::Interrupt] {
+        assert!(matches!(reader.send(id.clone(), action).await,
+            Err(plexus_dispatch::DispatchError::Refused(_))));
+    }
+    let mut events = f.dispatch.events(id.clone(), None).unwrap();
+    assert!(matches!(next(&mut events).await.response, R::SessionStarted { .. }));
+    for body in ["".into(), " \t ".into(), "escaped\x1b[201~".into(), "line\rfeed".into(), "x".repeat(1024 * 1024 + 1)] {
+        assert!(matches!(f.dispatch.send(id.clone(), AgentInput::Prompt(body)).await,
+            Err(plexus_dispatch::DispatchError::Refused(_))));
+    }
+    let prompt = "Look at this:\nfn main() {\n\tprint!(\"hello\");\n}";
+    f.dispatch.send(id.clone(), AgentInput::Prompt(prompt.into())).await.unwrap();
+    assert_eq!(response(&next(&mut events).await, "user.message")["text"], prompt);
+    assert!(matches!(next(&mut events).await.response, R::TurnStarted { .. }));
+    assert_eq!(response(&next(&mut events).await, "text.delta")["text"], prompt);
+    assert_eq!(response(&next(&mut events).await, "message")["text"], prompt);
+    assert_eq!(response(&next(&mut events).await, "turn.terminal")["status"], "completed");
+    f.dispatch.stop(id).await.unwrap();
+    assert!(matches!(next(&mut events).await.response, R::RunEnded {..}));
+    assert!(events.next().await.is_none());
 }
 
 #[tokio::test]

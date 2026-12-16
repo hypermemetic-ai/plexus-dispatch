@@ -63,6 +63,13 @@ pub mod dispatch {
         pub kind: String,
     }
 
+    /// A prompt is one message, including its line breaks. An interrupt
+    /// requests cancellation of the turn and leaves the agent running.
+    pub enum AgentInput {
+        Prompt(String),
+        Interrupt,
+    }
+
     /// Public choices for one installed program and one approved folder.
     /// The top-level effort list applies to the program's default model.
     pub struct ChatCatalog {
@@ -397,7 +404,10 @@ pub mod dispatch {
                     events.end_run(status);
                 }
             }));
-            let held = Held { id, name, kind, agent, options, screen, cwd, started, term, log, images };
+            let plan = matches!(agent, Some(Agent::Codex))
+                && options.as_ref().and_then(|o| o.mode.as_deref()) == Some("plan");
+            let input = Arc::new(tokio::sync::Mutex::new(InputState { plan }));
+            let held = Held { id, name, kind, agent, options, screen, cwd, started, term, log, images, input };
             let session = describe(&held);
             self.registry.sessions.lock().unwrap().push(held);
             Ok(session)
@@ -442,11 +452,59 @@ pub mod dispatch {
             }))
         }
 
+        /// Send one structured action. Acceptance is not evidence of a reply.
+        /// Watch events for user.message and the subsequent turn outcome.
+        pub async fn send(&self, id: String, action: AgentInput) -> Result<(), DispatchError> {
+            self.require_write()?;
+            let (term, screen, input) = {
+                let sessions = self.registry.sessions.lock().unwrap();
+                let held = sessions.iter().find(|h| h.id == id).ok_or_else(|| DispatchError::NotFound(id.clone()))?;
+                if held.agent.is_none() {
+                    return Err(DispatchError::Refused("expected a structured agent".into()));
+                }
+                (held.term.clone(), held.screen, held.input.clone())
+            };
+            if let AgentInput::Prompt(text) = &action
+                && (text.len() > 1024 * 1024 || text.trim().is_empty()
+                    || text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t'))) {
+                return Err(DispatchError::Refused("invalid prompt or over 1 MiB".into()));
+            }
+            // Serialize paste + Enter across paired devices too. Do not hold
+            // the session registry while waiting or touching the terminal.
+            let mut state = input.lock().await;
+            self.require_write()?;
+            if term.status() != Status::Running { return Err(DispatchError::Ended(id)); }
+            if !screen {
+                return term.agent_input(action).map_err(|e| write_error(&id, e));
+            }
+            let AgentInput::Prompt(mut text) = action else {
+                return term.write(vec![27]).map_err(|e| write_error(&id, e));
+            };
+            if state.plan && !text.starts_with("/plan ") {
+                if text.starts_with('/') {
+                    return Err(DispatchError::Refused("start plan mode with a task".into()));
+                }
+                text.insert_str(0, "/plan ");
+            }
+            term.write(format!("\x1b[200~{text}\x1b[201~").into_bytes()).map_err(|e| write_error(&id, e))?;
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            self.require_write()?;
+            term.write(vec![b'\r']).map_err(|e| write_error(&id, e))?;
+            state.plan = false;
+            Ok(())
+        }
+
         /// Write a single chunk of keys and acknowledge the accepted byte count.
         pub fn write(&self, id: String, keys: Bytes) -> Result<u64, DispatchError> {
             self.require_write()?;
             let count = keys.len() as u64;
-            self.term(&id)?.write(keys).map_err(|e| write_error(&id, e))?;
+            let (term, input) = {
+                let sessions = self.registry.sessions.lock().unwrap();
+                let held = sessions.iter().find(|h| h.id == id).ok_or_else(|| DispatchError::NotFound(id.clone()))?;
+                (held.term.clone(),held.input.clone())
+            };
+            let _guard = input.try_lock().map_err(|_| DispatchError::Failed("agent input in progress".into()))?;
+            term.write(keys).map_err(|e| write_error(&id, e))?;
             Ok(count)
         }
 
@@ -470,14 +528,12 @@ pub mod dispatch {
         /// `\x1b[B`). Answers how many bytes went in, once the input ends.
         pub async fn type_(&self, id: String, keys: Input<Bytes>) -> Result<u64, DispatchError> {
             self.require_write()?;
-            let term = self.term(&id)?;
+            self.term(&id)?;
             let mut keys = keys;
             let mut sent = 0u64;
             while let Some(chunk) = keys.next().await {
                 let chunk = chunk.map_err(|f| DispatchError::Failed(f.message))?;
-                self.require_write()?;
-                sent += chunk.len() as u64;
-                term.write(chunk).map_err(|e| write_error(&id, e))?;
+                sent += self.write(id.clone(), chunk)?;
             }
             Ok(sent)
         }
@@ -506,6 +562,10 @@ pub mod dispatch {
 
 use crate::dispatch::{Frame, Session, Snapshot};
 
+struct InputState {
+    plan: bool,
+}
+
 struct Held {
     id: String,
     name: Option<String>,
@@ -518,6 +578,7 @@ struct Held {
     screen: bool,
     log: Arc<EventLog>,
     images: Arc<images::Images>,
+    input: Arc<tokio::sync::Mutex<InputState>>,
 }
 
 #[derive(Default, serde::Serialize)]
