@@ -137,8 +137,8 @@ pub(crate) fn prepare(spec: &mut Spec, log: Arc<EventLog>) -> io::Result<Collect
         });
     })?;
     spec.argv.extend(["--session-id".into(), id, "--plugin-dir".into(), plugin.to_string_lossy().into_owned()]);
-    spec.env.insert("LOCUS_CLAUDE_SOCKET".into(), path.to_string_lossy().into_owned());
-    spec.env.insert("LOCUS_CLAUDE_TOKEN".into(), token);
+    spec.env.insert("PLEXUS_DISPATCH_CLAUDE_SOCKET".into(), path.to_string_lossy().into_owned());
+    spec.env.insert("PLEXUS_DISPATCH_CLAUDE_TOKEN".into(), token);
     Ok(Collector { _files: files, _stop: stop })
 }
 
@@ -216,7 +216,7 @@ mod tests {
         let log = EventLog::new("one", "claude");
         let _first = prepare(&mut first, log.clone()).unwrap();
         let _second = prepare(&mut second, EventLog::new("two", "claude")).unwrap();
-        let path = &first.env["LOCUS_CLAUDE_SOCKET"];
+        let path = &first.env["PLEXUS_DISPATCH_CLAUDE_SOCKET"];
         let request = |token: &str, origin: &str| {
             let mut socket = UnixStream::connect(path).unwrap();
             let body = r#"[{"event":"future","data":{"raw":true}}]"#;
@@ -225,7 +225,7 @@ mod tests {
             socket.read_to_string(&mut response).unwrap();
             response.lines().next().unwrap().to_owned()
         };
-        let bearer = |spec: &Spec| format!("Authorization: Bearer {}\r\n", spec.env["LOCUS_CLAUDE_TOKEN"]);
+        let bearer = |spec: &Spec| format!("Authorization: Bearer {}\r\n", spec.env["PLEXUS_DISPATCH_CLAUDE_TOKEN"]);
         assert_ne!(bearer(&first), bearer(&second));
         for (token, origin) in [
             (String::new(), ""), (bearer(&second), ""), (bearer(&first), "Origin: https://foreign.invalid\r\n")

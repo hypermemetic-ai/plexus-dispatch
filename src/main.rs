@@ -50,8 +50,6 @@ fn run() -> io::Result<()> {
         }
     }
     let programs = std::env::var_os("PLEXUS_DISPATCH_CONFIG")
-        .or_else(|| std::env::var_os("AGENT_TERMINAL_CONFIG"))
-        .or_else(|| std::env::var_os("LOCUS_CONFIG"))
         .map(|p| Programs::load(p.as_ref()))
         .transpose()?
         .unwrap_or_default();

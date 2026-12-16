@@ -9,7 +9,7 @@ use tokio::time::{sleep, timeout};
 #[tokio::test]
 async fn codex_screen_and_observer_retry_backfill_stream_tools_and_leave_approval_to_screen() {
     let temp = tempfile::tempdir().unwrap();
-    let config = temp.path().join("locus.json");
+    let config = temp.path().join("dispatch.json");
     let standin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/codex_standin.py");
     let argv = json!(["/usr/bin/python3", standin]);
     let report_path = temp.path().join("report.json");
@@ -163,7 +163,7 @@ async fn codex_screen_and_observer_retry_backfill_stream_tools_and_leave_approva
 #[tokio::test]
 async fn codex_stops_an_unresponsive_app_server_within_the_deadline() {
     let temp = tempfile::tempdir().unwrap();
-    let config = temp.path().join("locus.json");
+    let config = temp.path().join("dispatch.json");
     let report = temp.path().join("report.json");
     let standin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/codex_standin.py");
     let policy = json!({"programs":{"mock":{"agent":"codex","argv":["/usr/bin/python3",standin]}},

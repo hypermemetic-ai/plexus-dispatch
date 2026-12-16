@@ -84,12 +84,12 @@ arguments locally. For example, after substituting the installed paths:
 }
 ```
 
-Set `PLEXUS_DISPATCH_CONFIG` to the launch file for the standalone binary.
-When unset, Dispatch tries `AGENT_TERMINAL_CONFIG`, then `LOCUS_CONFIG`.
-The Locus host continues to load `locus.json` from the computer’s data directory.
-An absent file or empty list disables launches. Both folder names are
-resolved by the machine and must match exactly. The child starts in the
-checked directory held open through spawn. Its initial environment is
+The standalone binary reads its launch file only from `PLEXUS_DISPATCH_CONFIG`.
+An unset variable, absent file or empty list disables launches. When Locus
+embeds Dispatch, the host supplies the launch list directly.
+
+The requested directory must resolve to an exact match in the launch list.
+Dispatch keeps the directory open through spawn. The initial environment is
 `SHELL=/bin/sh` plus the file's explicit values, including any override
 of `SHELL`.
 

@@ -7,7 +7,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use plexus_dispatch::{Dispatch, Programs};
 use plexus_dispatch::terminal::pty::{Pty, in_session};
-use plexus::{Connection, Server, pair};
+use plexus::{Connection, PeerInterface, Server, pair};
 use serde_json::{Value, json};
 
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -130,6 +130,33 @@ impl Watch {
 fn gone(pid: u64) -> bool {
     let pid = pid as libc::pid_t;
     unsafe { libc::kill(-pid, 0) != 0 && libc::kill(pid, 0) != 0 }
+}
+
+#[tokio::test]
+async fn standalone_loads_only_the_dispatch_launch_list() {
+    let fixture = Fixture::new();
+    let config = fixture.temp.path().join("config.json");
+    for setting in ["AGENT_TERMINAL_CONFIG", "LOCUS_CONFIG", "PLEXUS_DISPATCH_CONFIG"] {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_plexus-dispatch"));
+        command.env_clear().env(setting, &config).kill_on_drop(true);
+        let (mut child, channel) = plexus::stdio::child(&mut command).unwrap();
+        let (conn, driver) = Connection::new(channel, Some(Dispatch::HASH));
+        tokio::spawn(driver);
+        let client = Dispatch::client(conn);
+        let result = client.start("claude".into(), fixture.dir().into(), None, None, None).await;
+        if setting == "PLEXUS_DISPATCH_CONFIG" {
+            let session = result.unwrap();
+            assert!(session.alive);
+            client.stop(session.id).await.unwrap();
+        } else {
+            let error = result.expect_err("a retired setting must never enable launches");
+            assert_eq!(error.code(), Some("refused"), "{setting}: {error}");
+            assert!(client.sessions().await.unwrap().is_empty());
+        }
+        drop(client);
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await.unwrap().unwrap();
+        assert!(status.success(), "{setting}: {status}");
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

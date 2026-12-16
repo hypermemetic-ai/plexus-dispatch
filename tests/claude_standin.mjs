@@ -12,10 +12,10 @@ if (reject) args.shift();
 if (args[0] === "plugin" && args[1] === "validate") {
   assert.equal(args.length, 3);
   assert.equal(process.env.HOME, process.cwd());
-  assert.equal(process.env.LOCUS_CLAUDE_SOCKET, undefined);
-  assert.equal(process.env.LOCUS_CLAUDE_TOKEN, undefined);
+  assert.equal(process.env.PLEXUS_DISPATCH_CLAUDE_SOCKET, undefined);
+  assert.equal(process.env.PLEXUS_DISPATCH_CLAUDE_TOKEN, undefined);
   assert.equal(process.env.STANDIN_MACHINE_SETTING, undefined);
-  assert.equal(JSON.parse(await readFile(args[2] + "/.claude-plugin/plugin.json")).name, "locus-stream");
+  assert.equal(JSON.parse(await readFile(args[2] + "/.claude-plugin/plugin.json")).name, "dispatch-stream");
   const hooks = JSON.parse(await readFile(args[2] + "/hooks/hooks.json"));
   const mod = await import(pathToFileURL(args[2] + "/hooks/" + hooks.modules[0]));
   assert.equal(typeof mod.register, "function");
@@ -23,8 +23,8 @@ if (args[0] === "plugin" && args[1] === "validate") {
 }
 if (reject) assert.ok(args.includes("--print"), "a rejected mod never starts a TUI");
 if (!args.length) {
-  assert.equal(process.env.LOCUS_CLAUDE_SOCKET, undefined);
-  assert.equal(process.env.LOCUS_CLAUDE_TOKEN, undefined);
+  assert.equal(process.env.PLEXUS_DISPATCH_CLAUDE_SOCKET, undefined);
+  assert.equal(process.env.PLEXUS_DISPATCH_CLAUDE_TOKEN, undefined);
   console.log("ordinary launch");
   process.exit(0);
 }

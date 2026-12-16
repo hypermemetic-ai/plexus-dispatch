@@ -22,7 +22,7 @@ impl Fixture {
         let files = tempfile::tempdir().unwrap();
         let driver = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/claude_standin.mjs");
         let argv = json!([node(), driver]);
-        let config = files.path().join("locus.json");
+        let config = files.path().join("dispatch.json");
         std::fs::write(&config, json!({
             "folders":[files.path()], "env":{"STANDIN_MACHINE_SETTING":"configured"}, "programs":{
                 "rejected":{"argv":[node(),driver,"--standin-reject-mod"],"agent":"claude"},
@@ -189,7 +189,7 @@ async fn check_two_turns(kind: &str) {
 #[tokio::test]
 async fn ordinary_claude_launch_inherits_no_capture_or_setting() {
     let f = Fixture::new();
-    let config = std::fs::read(f.files.path().join("locus.json")).unwrap();
+    let config = std::fs::read(f.files.path().join("dispatch.json")).unwrap();
     let marked = f.start("screen").await;
     f.screen_shows(&marked.id, "observer ready").await;
     let plain = f.start("ordinary").await;
@@ -200,7 +200,7 @@ async fn ordinary_claude_launch_inherits_no_capture_or_setting() {
         .current_dir(f.files.path()).output().unwrap();
     assert!(standalone.status.success());
     assert_eq!(standalone.stdout, b"ordinary launch\n");
-    assert_eq!(std::fs::read(f.files.path().join("locus.json")).unwrap(), config);
+    assert_eq!(std::fs::read(f.files.path().join("dispatch.json")).unwrap(), config);
     assert_eq!(std::fs::read_dir(f.files.path()).unwrap().count(), 1);
     f.dispatch.stop(marked.id).await.unwrap();
 }

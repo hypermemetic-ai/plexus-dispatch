@@ -27,6 +27,6 @@ tungstenite = "0.30"
 tokio = { version = "1", features = ["net", "io-util", "rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt", "time"] }
+tokio = { version = "1", features = ["macros", "process", "rt", "time"] }
 plexus-proto = { path = "../plexus-proto" }
 vt100 = "0.15"

@@ -10,7 +10,7 @@ async function drain($, heartbeat = false) {
   if (sending) return;
   sending = true;
   try {
-    address ??= Promise.all([$.env.get("LOCUS_CLAUDE_SOCKET"), $.env.get("LOCUS_CLAUDE_TOKEN")]);
+    address ??= Promise.all([$.env.get("PLEXUS_DISPATCH_CLAUDE_SOCKET"), $.env.get("PLEXUS_DISPATCH_CLAUDE_TOKEN")]);
     const [socketPath, token] = await address;
     if (!socketPath || !token) throw Error();
     while (queue.length || droppedTail || droppedBefore || heartbeat) {
