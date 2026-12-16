@@ -10,7 +10,35 @@ fn missing() -> DispatchError {
 }
 
 #[cfg(unix)]
+mod continuation;
+#[cfg(unix)]
 mod files;
+#[cfg(unix)]
+pub(crate) use continuation::adopt;
+#[cfg(unix)]
+pub(crate) use files::profile_id;
+#[cfg(not(unix))]
+pub(crate) fn profile_id(_: &crate::Programs, _: crate::Agent) -> Option<String> {
+    None
+}
+
+/// A first-run profile may have only a pinned location until the initial
+/// launch creates its directory. Once a directory is pinned, require it too.
+pub(crate) fn same_profile(pin: &str, current: Option<&str>) -> bool {
+    current.is_some_and(|id| {
+        id == pin
+            || (pin.len() == 64
+                && id
+                    .strip_prefix(pin)
+                    .is_some_and(|tail| tail.starts_with(':')))
+    })
+}
+#[cfg(not(unix))]
+pub(crate) fn adopt(_: &crate::Dispatch, _: &str) -> Result<crate::Session, DispatchError> {
+    Err(DispatchError::Refused(
+        "Native continuation is unavailable on this computer".into(),
+    ))
+}
 #[cfg(unix)]
 mod records;
 #[cfg(unix)]
@@ -26,12 +54,23 @@ pub(super) struct Index {
 
 #[cfg(unix)]
 fn managed(registry: &Registry) -> std::collections::HashSet<(String, String)> {
+    let profiles: std::collections::HashMap<_, _> = [crate::Agent::Codex, crate::Agent::Claude]
+        .into_iter()
+        .map(|a| (a.name(), profile_id(&registry.programs, a)))
+        .collect();
+    let matches = |agent: &str, pin: &Option<String>| {
+        pin.as_ref()
+            .is_none_or(|p| same_profile(p, profiles.get(agent).and_then(Option::as_deref)))
+    };
     let mut ids: std::collections::HashSet<_> = registry
         .sessions
         .lock()
         .unwrap()
         .iter()
         .filter_map(|h| {
+            if !matches(h.agent?.name(), &h.native_profile) {
+                return None;
+            }
             let native = h
                 .log
                 .native
@@ -48,6 +87,7 @@ fn managed(registry: &Registry) -> std::collections::HashSet<(String, String)> {
             .lock()
             .unwrap()
             .values()
+            .filter(|s| matches(&s.agent, &s.native_profile))
             .map(|s| (s.agent.clone(), s.native.clone())),
     );
     ids
@@ -63,6 +103,7 @@ pub(super) fn list(
     if !matches!(agent.as_deref(), None | Some("codex" | "claude")) {
         return Err(DispatchError::Refused("Unknown history source".into()));
     }
+    let _adoption = registry.adopting.lock().unwrap();
     let tracked = managed(registry);
     let mut index = registry.history.lock().unwrap();
     if after.is_none() {
@@ -101,7 +142,7 @@ pub(super) fn list(
         examined += 1;
         match row
             .open(&registry.programs)
-            .and_then(|mut f| records::describe(row, &mut f))
+            .and_then(|mut f| records::describe(row, &mut f, &registry.programs))
         {
             Ok(Some(session)) => page.sessions.push(session),
             Ok(None) => (),

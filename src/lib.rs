@@ -5,7 +5,9 @@ pub mod terminal;
 
 #[cfg(unix)] mod claude;
 #[cfg(unix)] mod codex;
+#[cfg(unix)] mod jsonl;
 mod events;
+mod conversations;
 mod messages;
 mod history;
 mod images;
@@ -33,6 +35,8 @@ struct Registry {
     next_id: AtomicU64,
     instance: std::hash::RandomState,
     history: Mutex<history::Index>,
+    adopting: Mutex<()>,
+    ledger: std::sync::OnceLock<Option<Arc<conversations::Ledger>>>,
 }
 
 const DEFAULT_SIZE: Size = Size { cols: 120, rows: 40 };
@@ -127,6 +131,10 @@ pub mod dispatch {
     /// A session: one agent in one terminal.
     pub struct Session {
         pub id: String,
+        /// Visible only on a connection authorized for private conversation history.
+        pub conversation: Option<String>,
+        /// Prefix for a client nonce. Binds retries to this session on this registration.
+        pub destination: Option<String>,
         pub name: Option<String>,
         pub kind: String,
         pub agent: Option<String>,
@@ -149,8 +157,7 @@ pub mod dispatch {
         pub pid: Option<u32>,
     }
 
-    /// A read-only conversation discovered on this computer. The opaque
-    /// reference cannot be used to start an agent or address a file.
+    /// An opaque local history reference. Continue always rechecks eligibility.
     pub struct SavedConversation {
         pub reference: String,
         pub agent: String,
@@ -158,6 +165,8 @@ pub mod dispatch {
         pub project: Option<String>,
         pub updated: u64,
         pub archived: bool,
+        pub resumable: bool,
+        pub reason: Option<String>,
     }
 
     pub struct HistoryPage {
@@ -165,6 +174,49 @@ pub mod dispatch {
         pub next: Option<String>,
         pub unavailable: Vec<String>,
         pub truncated: bool,
+    }
+
+    /// One local session contributing to a conversation. No peer titles,
+    /// snippets, sessions or counts are disclosed by a replica.
+    pub struct ThreadSummary {
+        pub conversation: String,
+        pub session: String,
+        pub started: u64,
+        pub title: String,
+        pub updated: u64,
+        pub agent: String,
+        pub project: Option<String>,
+        pub sequence: u64,
+        pub current: bool,
+        pub shared: bool,
+        pub proof: String,
+    }
+
+    /// A public turn on its executing computer. Use (sequence, turn) for
+    /// total order. The live event range is (from, until] on this session.
+    pub struct Turn {
+        pub conversation: String,
+        pub turn: String,
+        pub sequence: u64,
+        pub session: String,
+        pub started: u64,
+        pub time: u64,
+        pub agent: String,
+        pub project: Option<String>,
+        pub model: Option<String>,
+        pub effort: Option<String>,
+        pub status: String,
+        pub prompt: String,
+        pub reply: Option<String>,
+        pub from: u64,
+        pub until: Option<u64>,
+        /// Short-lived signed assignment and delivery state. Carries no prose.
+        pub proof: String,
+    }
+
+    pub struct TurnPage {
+        pub turns: Vec<Turn>,
+        pub previous: Option<u64>,
     }
 
     /// One public response. Turn, actor and item identify the source across
@@ -357,8 +409,10 @@ pub mod dispatch {
     pub struct Dispatch {
         pub(super) registry: Arc<Registry>,
         pub(super) history_enabled: bool,
+        pub(super) may_read_history: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
         pub(super) may_write: Arc<dyn Fn() -> bool + Send + Sync>,
         pub(super) providers: providers::Providers,
+        pub(super) conversations: conversations::Access,
     }
 
     impl Default for Dispatch {
@@ -371,18 +425,22 @@ pub mod dispatch {
         /// Terminals from `backend`, each kind running its program from
         /// `programs`.
         pub fn new(backend: Box<dyn Backend>, programs: Programs) -> Dispatch {
+            saved::load_continuations(&programs);
             Dispatch {
-                registry: Arc::new(Registry { backend, programs, restoring: Default::default(), sessions: Mutex::default(), next_id: AtomicU64::new(1), instance: Default::default(), history: Mutex::default() }),
+                registry: Arc::new(Registry { backend, programs, restoring: Default::default(), sessions: Mutex::default(), next_id: AtomicU64::new(1), instance: Default::default(), history: Mutex::default(), adopting: Mutex::default(), ledger: Default::default() }),
                 history_enabled: false,
+                may_read_history: None,
                 may_write: Arc::new(|| true),
                 providers: Default::default(),
+                conversations: Default::default(),
             }
         }
 
         // A grant authorizes this connection for this exact session route.
         // Keep host callbacks outside the shared terminal registry lock.
-        fn require_session_write(&self, id: &str) -> Result<(), DispatchError> {
+        pub(super) fn require_session_write(&self, id: &str) -> Result<(), DispatchError> {
             self.require_write()?;
+            self.check_session_access(id)?;
             let grant = self.registry.sessions.lock().unwrap().iter().find(|h| h.id == id)
                 .map(|h| h.grant.clone()).ok_or_else(||DispatchError::NotFound(id.into()))?;
             self.providers.check(grant.as_ref())
@@ -393,6 +451,7 @@ pub mod dispatch {
         }
 
         fn screen_term(&self, id: &str) -> Result<Arc<dyn Terminal>, DispatchError> {
+            self.check_session_access(id)?;
             let sessions = self.registry.sessions.lock().unwrap();
             let held = sessions.iter().find(|h| h.id == id).ok_or_else(|| DispatchError::NotFound(id.into()))?;
             if !held.screen { return Err(DispatchError::Failed("session has no screen".into())); }
@@ -400,7 +459,10 @@ pub mod dispatch {
         }
 
         fn session(&self, id: &str) -> Result<Session, DispatchError> {
-            self.registry.sessions.lock().unwrap().iter().find(|h| h.id == id).map(describe).ok_or_else(|| DispatchError::NotFound(id.to_owned()))
+            self.check_session_access(id)?;
+            let mut session = self.registry.sessions.lock().unwrap().iter().find(|h| h.id == id).map(describe).ok_or_else(|| DispatchError::NotFound(id.to_owned()))?;
+            self.link_session(&mut session);
+            Ok(session)
         }
 
         /// Fetch launch choices and public commands. Only writers can discover
@@ -421,7 +483,11 @@ pub mod dispatch {
             // Both the Claude validator and the Codex socket rendezvous can take
             // seconds. Keep existing event streams and PTYs live during startup.
             let dispatch = self.clone();
-            tokio::task::spawn_blocking(move || dispatch.start_session(kind, cwd, name, cols, rows, options))
+            tokio::task::spawn_blocking(move || {
+                let mut session = dispatch.start_session(kind, cwd, name, cols, rows, options)?;
+                dispatch.link_session(&mut session);
+                Ok(session)
+            })
                 .await.map_err(|_| DispatchError::Failed("agent launch failed".into()))?
         }
 
@@ -430,11 +496,16 @@ pub mod dispatch {
             let size = size(cols.unwrap_or(DEFAULT_SIZE.cols), rows.unwrap_or(DEFAULT_SIZE.rows))?;
             // Only resume a handle loaded from this host's private catalog.
             if let Some(id) = kind.strip_prefix("resume:") {
+                let _guard = self.registry.adopting.lock().unwrap();
                 if options.is_some() {
                     return Err(DispatchError::Refused("resume uses saved launch options".into()));
                 }
                 let saved = &self.registry.programs.saved;
                 let record = saved.lock().unwrap().remove(id).ok_or_else(|| DispatchError::NotFound(id.into()))?;
+                if !self.can_access_owner(record.owner.as_deref()) {
+                    saved.lock().unwrap().insert(id.into(),record);
+                    return Err(DispatchError::NotFound(id.into()));
+                }
                 let result = self.open_session(record.kind.clone(), record.cwd.clone(), None, size, record.options.clone(), Some(&record));
                 if result.is_err() { saved.lock().unwrap().insert(id.into(),record); }
                 return result;
@@ -442,11 +513,16 @@ pub mod dispatch {
             self.open_session(kind, cwd, name, size, options, None)
         }
 
-        fn open_session(&self, kind: String, cwd: String, name: Option<String>, size: Size, options: Option<LaunchOptions>, resume: Option<&saved::Saved>) -> Result<Session, DispatchError> {
+        pub(super) fn open_session(&self, kind: String, cwd: String, name: Option<String>, size: Size, options: Option<LaunchOptions>, resume: Option<&saved::Saved>) -> Result<Session, DispatchError> {
             self.require_write()?;
             let program = self.registry.programs.programs.get(&kind)
                 .ok_or_else(|| DispatchError::Refused("program is not listed".into()))?;
             let (argv, agent, screen) = program.launch();
+            if let Some(expected) = resume.and_then(|r| r.native_profile.as_ref())
+                && !history::same_profile(expected, agent.and_then(|a| history::profile_id(&self.registry.programs, a)).as_deref())
+            {
+                return Err(DispatchError::Refused("The native session profile changed".into()));
+            }
             let (folder, cwd) = self.registry.programs.folder(Path::new(&cwd))?;
             let mut options = options;
             let mut env = self.registry.programs.env.clone();
@@ -456,18 +532,24 @@ pub mod dispatch {
             // symlink cannot move the child elsewhere after the authorization check.
             let spec = Spec { argv: argv.to_vec(), cwd: programs::fd_path(&folder), env, size };
             let started = resume.map_or_else(now_ms, |s| s.started);
-            let persistent = self.registry.programs.directory.as_ref().filter(|_| agent.is_some());
+            let owner = resume.and_then(|s| s.owner.clone());
+            let manual = owner.as_ref().and_then(|_| self.registry.programs.conversations.as_ref())
+                .map(|dir| dir.join("continuations"));
+            let persistent = self.registry.programs.directory.as_ref().or(manual.as_ref())
+                .filter(|_| matches!(agent, Some(Agent::Claude | Agent::Codex)));
             let id = if let Some(s) = resume { s.id.clone() }
-                else if persistent.is_some() { session_id().map_err(|e| DispatchError::Failed(e.to_string()))? }
+                else if agent.is_some() { session_id().map_err(|_| DispatchError::Failed("Could not allocate session identity".into()))? }
                 else { self.registry.next_id.fetch_add(1, Ordering::Relaxed).to_string() };
             let log = EventLog::new(&id, agent.map_or("", Agent::name));
+            let native_profile = agent.and_then(|a| history::profile_id(&self.registry.programs, a));
             if let Some(dir) = persistent {
                 let record = saved::Saved {
                     id:id.clone(), started, kind:kind.clone(), cwd:cwd.clone(),
                     agent:agent.unwrap().name().into(), native:resume.map(|s|s.native.clone()).unwrap_or_default(), options:options.clone(),
-                    route:approved.route, choice:approved.choice.clone(), running:false, screen:None,
+                    route:approved.route.clone(), choice:approved.choice.clone(), running:false, screen:None, owner:owner.clone(),
+                    native_profile:native_profile.clone(),
                 };
-                let restart = self.registry.programs.restart_agents != Some(false);
+                let restart = self.registry.programs.directory.is_some() && self.registry.programs.restart_agents != Some(false);
                 let _ = log.checkpoint.set(saved::Checkpoint::new(dir.clone(), record, restart));
             }
             if agent.is_some() {
@@ -502,7 +584,7 @@ pub mod dispatch {
             let plan = matches!(agent, Some(Agent::Codex))
                 && options.as_ref().and_then(|o| o.mode.as_deref()) == Some("plan");
             let input = Arc::new(tokio::sync::Mutex::new(InputState { plan }));
-            let held = Held { id, name, kind, agent, options, screen, cwd, started, term, log, images, input, grant:approved.grant, choice:approved.choice };
+            let held = Held { id, name, kind, agent, options, screen, cwd, started, term, log, images, input, grant:approved.grant, choice:approved.choice, owner, native_profile, route:approved.route };
             let session = describe(&held);
             self.registry.sessions.lock().unwrap().push(held);
             Ok(session)
@@ -510,9 +592,12 @@ pub mod dispatch {
 
         /// Every session, running or ended, oldest first.
         pub fn sessions(&self) -> Vec<Session> {
+            let scope = self.history_scope();
             let mut rows: Vec<_> = self.registry.sessions.lock().unwrap().iter()
+                .filter(|held| held.owner.is_none() || held.owner == scope)
                 .map(|held| (held.kind.clone(), describe(held))).collect();
             rows.extend(self.registry.programs.saved.lock().unwrap().values()
+                .filter(|saved| saved.owner.is_none() || saved.owner == scope)
                 .map(|saved| (saved.kind.clone(), saved.session())));
             // Identity checks can call the host. Release both registry locks first.
             let mut sessions: Vec<_> = rows.into_iter().map(|(kind, mut session)| {
@@ -520,6 +605,7 @@ pub mod dispatch {
                     && !self.can_read_choice(&kind, &session.cwd, choice) {
                     session.choice = None;
                 }
+                self.link_session(&mut session);
                 session
             }).collect();
             sessions.sort_by_key(|s| s.started);
@@ -537,14 +623,62 @@ pub mod dispatch {
             self.read_history(move |registry| history::read(registry, reference, before, limit)).await
         }
 
+        /// Explicitly continue an eligible native conversation. Never submit a prompt.
+        pub async fn adopt(&self, reference: String) -> Result<Session, DispatchError> {
+            let dispatch = self.clone();
+            self.write_history(move |_| history::adopt(&dispatch, &reference)).await
+        }
+
+        /// List the local sessions and durable conversation fragments this owner can read.
+        pub async fn threads(&self) -> Result<Vec<ThreadSummary>, DispatchError> {
+            let dispatch = self.clone();
+            self.read_history(move |_| dispatch.thread_summaries()).await
+        }
+
+        /// Page public turns from the executing computer, in chronological order.
+        pub async fn thread(&self, conversation: String, before: Option<u64>, limit: u32) -> Result<TurnPage, DispatchError> {
+            let dispatch = self.clone();
+            self.read_history(move |_| dispatch.turn_page(&conversation, before, limit)).await
+        }
+
+        /// Allocate one immutable destination. A nonce is destination, dot, UUID.
+        /// A signed previous turn proves conversation membership across computers.
+        pub async fn assign(&self, id: String, started: u64, conversation: Option<String>, nonce: String, previous: Option<String>) -> Result<Turn, DispatchError> {
+            let dispatch = self.clone();
+            self.write_history(move |_| dispatch.assign_turn(&id, started, conversation.as_deref(), &nonce, previous.as_deref())).await
+        }
+
+        /// Claim an assigned turn durably before delivery. Subsequent calls only
+        /// reconcile the original submission, including after a lost acknowledgement.
+        pub async fn submit(&self, turn: String, text: String) -> Result<Turn, DispatchError> {
+            self.require_write()?;
+            let receipt = self.submit_turn(&turn, text).await?;
+            self.require_write()?;
+            Ok(receipt)
+        }
+
+        /// Look up a turn ID or its original nonce without attempting delivery.
+        pub async fn delivery(&self, turn: String) -> Result<Turn, DispatchError> {
+            let dispatch = self.clone();
+            self.read_history(move |_| dispatch.lookup_turn(&turn)).await
+        }
+
+        /// Merge a registered peer's signed assignment. Grants no execution authority.
+        pub async fn replicate(&self, proof: String) -> Result<(), DispatchError> {
+            let dispatch = self.clone();
+            self.write_history(move |_| dispatch.merge_turn(&proof)).await
+        }
+
         /// Replay the session's structured items after the supplied offset, then follow live.
         pub fn events(&self, id: String, after: Option<u64>) -> Result<impl Stream<Item = AgentItem>, DispatchError> {
+            self.check_session_access(&id)?;
             let log = self.registry.sessions.lock().unwrap().iter().find(|h| h.id == id)
                 .map(|h| h.log.clone()).ok_or(DispatchError::NotFound(id))?;
             log.read(after.unwrap_or(0))
         }
 
         fn chat_log(&self, id: String, started: u64) -> Result<Arc<EventLog>, DispatchError> {
+            self.check_session_access(&id)?;
             self.registry.sessions.lock().unwrap().iter()
                 .find(|h| h.id == id && h.started == started)
                 .map(|h| h.log.clone()).ok_or(DispatchError::NotFound(id))
@@ -582,14 +716,18 @@ pub mod dispatch {
         /// Send one structured action. Acceptance is not evidence of a reply.
         /// Watch events for user.message and the subsequent turn outcome.
         pub async fn send(&self, id: String, action: AgentInput) -> Result<(), DispatchError> {
+            self.send_input(id, action, None).await
+        }
+
+        pub(super) async fn send_input(&self, id: String, action: AgentInput, turn: Option<&Turn>) -> Result<(), DispatchError> {
             self.require_write()?;
-            let (term, screen, input) = {
+            let (term, screen, input, log) = {
                 let sessions = self.registry.sessions.lock().unwrap();
                 let held = sessions.iter().find(|h| h.id == id).ok_or_else(|| DispatchError::NotFound(id.clone()))?;
                 if held.agent.is_none() {
                     return Err(DispatchError::Refused("expected a structured agent".into()));
                 }
-                (held.term.clone(), held.screen, held.input.clone())
+                (held.term.clone(), held.screen, held.input.clone(), held.log.clone())
             };
             if let AgentInput::Prompt(text) = &action
                 && (text.len() > 1024 * 1024 || text.trim().is_empty()
@@ -601,6 +739,15 @@ pub mod dispatch {
             let mut state = input.lock().await;
             self.require_session_write(&id)?;
             if term.status() != Status::Running { return Err(DispatchError::Ended(id)); }
+            if let (Some(turn), AgentInput::Prompt(text)) = (turn, &action) {
+                if state.plan && text.starts_with('/') && !text.starts_with("/plan ") {
+                    return Err(DispatchError::Refused("start plan mode with a task".into()));
+                }
+                if !self.claim_turn(turn, &log, text)? {
+                    return Err(DispatchError::Refused("This turn has already been submitted".into()));
+                }
+                self.require_session_write(&id)?;
+            }
             if !screen {
                 return term.agent_input(action).map_err(|e| write_error(&id, e));
             }
@@ -646,7 +793,7 @@ pub mod dispatch {
                 let sessions = self.registry.sessions.lock().unwrap();
                 let held = sessions.iter().find(|h| h.id == id).ok_or_else(|| DispatchError::NotFound(id.clone()))?;
                 if held.term.status() != Status::Running { return Err(DispatchError::Ended(id)); }
-                if self.registry.programs.structured(&held.kind).is_ok_and(|p| p.attachments == Some(false)) {
+                if self.registry.programs.structured(&held.kind).is_ok_and(|p| !p.attachments.unwrap_or(!matches!(p.agent, Agent::Jsonl))) {
                     return Err(DispatchError::Refused("this harness does not accept attachments".into()));
                 }
                 held.images.clone()
@@ -667,6 +814,32 @@ pub mod dispatch {
                 sent += self.write(id.clone(), chunk)?;
             }
             Ok(sent)
+        }
+
+        /// Reply to one live adapter request. Acceptance only queues the answer.
+        /// Terminal-owned requests can only be handled in the original terminal.
+        pub async fn answer(&self, id: String, started: u64, request: String, decision: String) -> Result<(), DispatchError> {
+            self.require_write()?;
+            if request.is_empty() || request.len() > 128 || decision.trim().is_empty() || decision.len() > 8192
+                || decision.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')) {
+                return Err(DispatchError::Refused("invalid response".into()));
+            }
+            let (term, input) = {
+                let sessions = self.registry.sessions.lock().unwrap();
+                let held = sessions.iter().find(|h| h.id == id && h.started == started)
+                    .ok_or_else(|| DispatchError::NotFound(id.clone()))?;
+                (held.term.clone(), held.input.clone())
+            };
+            let _guard = input.lock().await;
+            self.require_session_write(&id)?;
+            if !Arc::ptr_eq(&term, &self.term(&id)?) || term.status() != Status::Running {
+                return Err(DispatchError::Ended(id));
+            }
+            term.answer(&request, &decision).map_err(|e| match e.kind() {
+                std::io::ErrorKind::Unsupported => DispatchError::Refused("respond in the agent terminal".into()),
+                std::io::ErrorKind::InvalidInput => DispatchError::Refused("invalid or expired request".into()),
+                _ => write_error(&id, e),
+            })
         }
 
         /// Resize a session's terminal to `cols` by `rows`.
@@ -701,6 +874,9 @@ struct InputState {
 }
 
 struct Held {
+    owner: Option<String>,
+    native_profile: Option<String>,
+    route: Option<String>,
     choice: Option<dispatch::ModelChoice>,
     grant: Option<providers::Grant>,
     id: String,
@@ -759,7 +935,7 @@ impl Dispatch {
         // catalog unlocked while deciding which profiles this writer has.
         let pending: Vec<_> = programs.saved.lock().unwrap().values()
             .filter(|s| s.running).cloned().collect();
-        let ids: Vec<_> = pending.into_iter().filter(|s| {
+        let ids: Vec<_> = pending.into_iter().filter(|s| self.can_access_owner(s.owner.as_deref())).filter(|s| {
             s.choice.as_ref().is_none_or(|c| c.profile.is_none())
                 || (profiles && self.has_resume_profile(s))
         }).map(|s| s.id).collect();
@@ -809,18 +985,28 @@ impl Dispatch {
 
     /// Enable only for local owners or behind a signed, owner-only method gate.
     pub fn with_harness_history(&self, enabled: bool) -> Self {
-        Self { history_enabled: enabled, ..self.clone() }
+        Self { history_enabled: enabled, may_read_history: None, ..self.clone() }
+    }
+
+    /// A separately signed owner-read decision may remain live when typing
+    /// is disabled. It can never enable history on an unprivileged mount.
+    pub fn with_history_read_access(&self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self { may_read_history: Some(Arc::new(check)), ..self.clone() }
+    }
+
+    async fn write_history<T: Send + 'static>(&self, write: impl FnOnce(&Registry) -> Result<T, DispatchError> + Send + 'static) -> Result<T, DispatchError> {
+        self.require_write()?;
+        let answer = self.read_history(write).await?;
+        self.require_write()?;
+        Ok(answer)
     }
 
     async fn read_history<T: Send + 'static>(&self, read: impl FnOnce(&Registry) -> Result<T, DispatchError> + Send + 'static) -> Result<T, DispatchError> {
-        if !self.history_enabled {
-            return Err(DispatchError::Refused("Private history requires computer ownership".into()));
-        }
-        self.require_write()?;
+        self.owner_scope()?;
         let registry = self.registry.clone();
         let answer = tokio::task::spawn_blocking(move || read(&registry)).await
             .map_err(|_| DispatchError::Failed("History unavailable".into()))??;
-        self.require_write()?;
+        self.owner_scope()?;
         Ok(answer)
     }
 
@@ -872,6 +1058,10 @@ fn launch(dispatch: &Dispatch, mut spec: Spec, agent: Option<Agent>, screen: boo
         Some(Agent::Claude) => {
             spec.argv.extend(extra);
             return Ok((claude::headless(spec, log).map_err(failed)?, false, None));
+        }
+        Some(Agent::Jsonl) => {
+            spec.argv.extend(extra);
+            return Ok((jsonl::headless(spec, log).map_err(failed)?, false, None));
         }
         Some(Agent::Codex) => {
             let server = codex::prepare(&mut spec, log.clone()).map_err(failed)?;
@@ -939,6 +1129,8 @@ fn describe(h: &Held) -> Session {
     };
     Session {
         id: h.id.clone(),
+        conversation: None,
+        destination: None,
         name: h.name.clone(),
         kind: h.kind.clone(),
         agent: h.agent.map(|a| a.name().to_owned()),

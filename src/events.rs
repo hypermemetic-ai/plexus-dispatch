@@ -46,6 +46,7 @@ pub(crate) mod claude;
 pub(crate) mod codex;
 #[cfg(unix)]
 mod public;
+#[cfg(unix)]
 pub(crate) use public::text as public_text;
 #[cfg(unix)]
 pub(crate) use public::credential;
@@ -67,6 +68,7 @@ pub(crate) struct EventLog {
 
 #[derive(Default)]
 struct State {
+    pending: VecDeque<crate::conversations::Pending>,
     records: VecDeque<(usize, Arc<AgentItem>)>,
     history: crate::messages::History,
     bytes: usize,
@@ -76,6 +78,34 @@ struct State {
 }
 
 impl EventLog {
+    pub(crate) fn cursor(&self) -> u64 {
+        self.state.lock().unwrap().last
+    }
+
+    pub(crate) fn claim(
+        &self, f: impl FnOnce(u64) -> Result<Option<crate::conversations::Pending>, DispatchError>,
+    ) -> Result<bool, DispatchError> {
+        let mut state = self.state.lock().unwrap();
+        if state.closed { return Err(DispatchError::Ended(self.session.clone())); }
+        let Some(pending) = f(state.last)? else { return Ok(false) };
+        // A terminal-only command may never echo a user message.
+        if state.pending.len() == 128 { state.pending.pop_front(); }
+        state.pending.push_back(pending);
+        Ok(true)
+    }
+
+    pub(crate) fn public_prose(&self, text: &str) -> String {
+        #[cfg(unix)]
+        if self.sensitive(&serde_json::to_string(text).unwrap()) {
+            return "[redacted]".into();
+        }
+        let prose = crate::conversations::prose(text);
+        match self.native.get().map(String::as_str).or_else(|| self.resume_id()) {
+            Some(id) if !id.is_empty() => prose.replace(id, "[session]"),
+            _ => prose,
+        }
+    }
+
     pub(crate) fn new(session: &str, agent: &str) -> Arc<Self> {
         Arc::new(Self {
             native: Default::default(),
@@ -237,6 +267,7 @@ impl EventLog {
             let (old, _) = state.records.pop_front().unwrap();
             state.bytes -= old;
         }
+        crate::conversations::observe(&mut state.pending, self, &item);
         let item = Arc::new(item);
         state.history.push(size, item.clone());
         state.records.push_back((size, item));

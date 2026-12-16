@@ -2,15 +2,15 @@
 //! provider or terminal files. Exclude tools, context, reasoning and metadata.
 use super::files::Entry;
 use crate::{
+    conversations::prose as public_text,
     dispatch::{AgentItem, AgentResponse, MessagePage, SavedConversation},
-    events::public_text,
     programs::Agent,
 };
 use serde_json::Value;
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const PREVIEW: u64 = 256 * 1024;
@@ -68,6 +68,7 @@ struct Prose {
 fn prose(row: &Entry, v: &Value) -> Option<Prose> {
     let p = &v["payload"];
     let (user, text, mirror) = match row.agent {
+        Agent::Jsonl => return None,
         Agent::Claude => {
             if v["isMeta"] == true
                 || v["isSidechain"] == true
@@ -110,7 +111,7 @@ fn prose(row: &Entry, v: &Value) -> Option<Prose> {
     }
     Some(Prose {
         user,
-        text: public_text(&text),
+        text: public_text(&text).replace(&row.id, "[session]"),
         mirror,
     })
 }
@@ -125,17 +126,19 @@ fn short(s: &str) -> String {
         .collect()
 }
 
-struct Summary {
-    title: String,
-    project: Option<String>,
+pub(super) struct Summary {
+    pub title: String,
+    pub project: Option<String>,
+    pub cwd: Option<PathBuf>,
 }
 
-fn inspect(row: &Entry, file: &mut File) -> io::Result<Option<Summary>> {
+pub(super) fn inspect(row: &Entry, file: &mut File) -> io::Result<Option<Summary>> {
     let size = file.metadata()?.len();
     let head = window(file, 0, size.min(PREVIEW))?;
     let mut title = None;
     let mut first = None;
     let mut project = None;
+    let mut cwd = None;
     let mut accepted = false;
     for line in head.split(|&b| b == b'\n') {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
@@ -158,13 +161,16 @@ fn inspect(row: &Entry, file: &mut File) -> io::Result<Option<Summary>> {
                     return Ok(None);
                 }
                 if v["type"] == "custom-title" {
-                    title = v["customTitle"].as_str().map(short)
+                    title = v["customTitle"]
+                        .as_str()
+                        .map(|s| short(&s.replace(&row.id, "[session]")))
                 }
                 &v
             }
             _ => &Value::Null,
         };
         if project.is_none() {
+            cwd = meta["cwd"].as_str().map(PathBuf::from);
             project = meta["cwd"]
                 .as_str()
                 .and_then(|s| Path::new(s).file_name())
@@ -189,18 +195,73 @@ fn inspect(row: &Entry, file: &mut File) -> io::Result<Option<Summary>> {
         .filter(|s| !s.is_empty())
         .or(first)
         .unwrap_or_else(|| "Untitled conversation".into());
-    Ok(Some(Summary { title, project }))
+    Ok(Some(Summary {
+        title,
+        project,
+        cwd,
+    }))
 }
 
-pub(super) fn describe(row: &Entry, file: &mut File) -> io::Result<Option<SavedConversation>> {
-    Ok(inspect(row, file)?.map(|summary| SavedConversation {
+pub(super) fn describe(
+    row: &Entry,
+    file: &mut File,
+    programs: &crate::Programs,
+) -> io::Result<Option<SavedConversation>> {
+    let Some(summary) = inspect(row, file)? else {
+        return Ok(None);
+    };
+    let reason = super::continuation::route(programs, row, &summary, file)
+        .err()
+        .map(String::from);
+    Ok(Some(SavedConversation {
         reference: row.reference.clone(),
         agent: row.agent.name().into(),
         title: summary.title,
         project: summary.project,
         updated: row.updated,
         archived: row.archived,
+        resumable: reason.is_none(),
+        reason,
     }))
+}
+
+/// Refuse an unfinished turn or a partially written log. Reading remains
+/// available even when the harness cannot safely accept a continuation.
+pub(super) fn settled(row: &Entry, file: &mut File) -> bool {
+    let Ok(bytes) = window(file, row.size.saturating_sub(PREVIEW), row.size) else {
+        return false;
+    };
+    if !bytes.ends_with(b"\n") {
+        return false;
+    }
+    for line in bytes
+        .split(|b| *b == b'\n')
+        .rev()
+        .filter(|line| !line.is_empty())
+    {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            return false;
+        };
+        if matches!(row.agent, Agent::Codex) && v["type"] == "event_msg" {
+            match v["payload"]["type"].as_str() {
+                Some("task_complete" | "turn_aborted") => return true,
+                Some("task_started" | "exec_approval_request" | "apply_patch_approval_request") => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        if matches!(row.agent, Agent::Claude)
+            && v["sessionId"].as_str() == Some(&row.id)
+            && v["message"]["stop_reason"] == "tool_use"
+        {
+            return false;
+        }
+        if let Some(p) = prose(row, &v) {
+            return !p.user;
+        }
+    }
+    false
 }
 
 pub(super) fn page(
@@ -302,4 +363,74 @@ pub(super) fn page(
         cursor,
         truncated,
     })
+}
+
+/// Read public prose once in chronological order, using the same filters and
+/// mirrored-message rule as the paged reader. Avoid repeatedly rescanning a
+/// long rollout, and never import tools, private hooks or native payloads.
+pub(super) fn transcript(
+    row: &Entry,
+    file: &mut File,
+) -> io::Result<Vec<(String, Option<String>)>> {
+    use std::io::{BufRead, BufReader};
+    file.rewind()?;
+    let mut input = BufReader::new(file.take(row.size));
+    let mut turns: Vec<(String, Option<String>)> = Vec::new();
+    let mut previous: Option<Prose> = None;
+    let mut line = Vec::new();
+    while !input.fill_buf()?.is_empty() {
+        line.clear();
+        input
+            .by_ref()
+            .take(1024 * 1024 + 1)
+            .read_until(b'\n', &mut line)?;
+        if !line.ends_with(b"\n") {
+            input.skip_until(b'\n')?;
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        if matches!(row.agent, Agent::Codex)
+            && v["type"] == "session_meta"
+            && (v["payload"]["id"] != row.id || v["payload"]["source"].get("subagent").is_some())
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let Some(mut message) = prose(row, &v) else {
+            continue;
+        };
+        if previous.as_ref().is_some_and(|p| {
+            p.mirror != message.mirror && p.user == message.user && p.text == message.text
+        }) {
+            previous = None;
+            continue;
+        }
+        if message.text.len() > MAX_MESSAGE {
+            message
+                .text
+                .truncate(message.text.floor_char_boundary(MAX_MESSAGE));
+            message.text.push('…');
+        }
+        if message.user {
+            turns.push((message.text.clone(), None));
+        } else {
+            if turns.is_empty() {
+                turns.push((String::new(), None));
+            }
+            let output = turns.last_mut().unwrap().1.get_or_insert_with(String::new);
+            if !output.is_empty() {
+                output.push_str("\n\n");
+            }
+            output.push_str(&message.text);
+        }
+        previous = Some(message);
+        if turns.len() > 100_000 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    if turns.is_empty() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(turns)
 }

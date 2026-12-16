@@ -18,6 +18,11 @@ pub(crate) struct Saved {
     pub route: Option<String>,
     pub choice: Option<crate::dispatch::ModelChoice>,
     pub native: String,
+    /// Sessions adopted from private history are never ordinary shared terminals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_profile: Option<String>,
     /// A missing bit is an older, manual-only resume handle.
     #[serde(default)]
     pub running: bool,
@@ -40,6 +45,8 @@ impl Saved {
     pub fn session(&self) -> Session {
         Session {
             id: self.id.clone(),
+            conversation: None,
+            destination: None,
             started: self.started,
             name: None,
             kind: format!("resume:{}", self.id),
@@ -139,11 +146,50 @@ impl Checkpoint {
     }
 }
 
-pub(crate) fn load(programs: &Programs, dir: PathBuf) -> io::Result<BTreeMap<String, Saved>> {
+pub(crate) fn ensure_directory(dir: &Path) -> io::Result<()> {
     let mut dirs = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
-    dirs.recursive(true).create(&dir)?;
+    dirs.recursive(true).create(dir)?;
+    let metadata = fs::symlink_metadata(dir)?;
+    if !metadata.is_dir() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions.
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(())
+}
+
+/// Explicit continuations are manual-only on a machine without automatic
+/// native session retention. No ordinary launch creates a record here.
+pub(crate) fn load_continuations(programs: &Programs) {
+    let Some(root) = programs.conversations.as_ref() else {
+        return;
+    };
+    let dir = root.join("continuations");
+    if !dir.is_dir() || ensure_directory(root).is_err() {
+        return;
+    }
+    if let Ok(records) = load(programs, dir) {
+        let mut saved = programs.saved.lock().unwrap();
+        for (id, mut record) in records {
+            if record.owner.is_none() || record.native_profile.is_none() {
+                continue;
+            }
+            record.running = false;
+            saved.entry(id).or_insert(record);
+        }
+    }
+}
+
+pub(crate) fn load(programs: &Programs, dir: PathBuf) -> io::Result<BTreeMap<String, Saved>> {
+    ensure_directory(&dir)?;
     let mut records = BTreeMap::new();
     for entry in fs::read_dir(dir)? {
         let Ok(entry) = entry else { continue };
@@ -168,6 +214,14 @@ pub(crate) fn load(programs: &Programs, dir: PathBuf) -> io::Result<BTreeMap<Str
         };
         let (_, agent, screen) = program.launch();
         if agent.map(|a| a.name()) != Some(r.agent.as_str())
+            || r.native_profile.as_ref().is_some_and(|profile| {
+                !crate::history::same_profile(
+                    profile,
+                    agent
+                        .and_then(|a| crate::history::profile_id(programs, a))
+                        .as_deref(),
+                )
+            })
             || (screen && r.agent == "claude" && r.screen.is_none())
             || programs.folder(r.cwd.as_ref()).is_err()
         {

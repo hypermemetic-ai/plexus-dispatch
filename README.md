@@ -1,6 +1,7 @@
 # Plexus Dispatch
 
-`plexus-dispatch` starts Claude Code or Codex on this computer, manages
+`plexus-dispatch` starts Claude Code, Codex or a configured
+[JSONL adapter](ADAPTERS.md) on this computer, manages
 terminal sessions and streams structured events. A Locus host mounts
 Dispatch alongside other services for a paired browser. The standalone
 `plexus-dispatch` binary serves the same `dispatch.*` interface.
@@ -37,6 +38,14 @@ Upgrade Locus and the browser together when this contract changes.
 | `sessions` | | every `session`, running or ended, oldest first |
 | `history` | `agent?` (`codex` or `claude`), `after?`, `limit` | saved conversations outside the live session list, newest first |
 | `conversation` | `reference`, `before?`, `limit` | a chronological page of saved user and assistant messages |
+| `adopt` | `reference` | join or continue the eligible native session without sending a prompt |
+| `threads` | | authorized local sessions, their conversation IDs, titles, order and signed receipts |
+| `thread` | `conversation`, `before?`, `limit` | up to 30 durable public turns executed on this computer |
+| `assign` | `id`, `started`, `conversation?`, `nonce`, `previous?` | reserve one turn for this destination without sending input |
+| `submit` | `turn`, `text` | claim the assigned turn and attempt delivery once |
+| `delivery` | `turn` | look up an existing turn by ID or original nonce |
+| `replicate` | `proof` | merge a peer's signed assignment or delivery receipt |
+| `answer` | `id`, `started`, `request`, `decision` | answer an outstanding [adapter request](ADAPTERS.md) on its originating session |
 | `screen` | `id` | `snapshot`: the screen now (an ended session's last one) |
 | `watch` | `id`, `after?` | the screen now or events after an offset, then live output, resizes and exit |
 | `events` | `id`, `after?` | replay structured items after the offset and follow until the session ends |
@@ -100,6 +109,62 @@ The requested directory must resolve to an exact match in the launch list.
 Dispatch keeps the directory open through spawn. The initial environment is
 `SHELL=/bin/sh` plus the file's explicit values, including any override
 of `SHELL`.
+
+### Continuing a conversation across computers
+
+Each authorized session has a stable `conversation`. A writer also gets
+`destination`, an opaque identifier for that session, start time and
+computer registration. Match sessions by these identities. Titles can
+repeat across sessions or computers.
+
+1. Load each reachable computer's `threads`. Group the local fragments by
+   `conversation`. Read `thread` on each authorized source, using
+   `previous` as the exclusive `before` cursor. Merge by ascending
+   `(sequence, turn)`. The public prompt, answer, model, effort, project
+   label, harness, receiving session and delivery status stay on their source.
+2. For an explicit send, select or start the exact authorized destination.
+   Review any text that should go to a different session. A fresh session
+   receives only the submitted text. The owner can leave a summary out.
+3. Create the nonce once as `session.destination + "." + crypto.randomUUID()`.
+   Call `assign` on that computer with its session ID and start time. For a
+   handoff include the original conversation ID and the latest turn's
+   `proof`, or the original session's `threads` proof before its first turn.
+   Refresh stale proofs on their source. An assignment starts no work.
+4. Call `submit` with the returned turn ID and the reviewed text. Follow
+   `events` after `from` through `until` when present. A range of zero to
+   zero means the original live cursor belongs to a previous process or
+   imported history. Use the stored public turn in that case.
+5. Carry the returned proof back to participating computers with
+   `replicate`. Refresh the receipt using `delivery` after completion.
+   Each recipient checks the Ed25519 signature, user, group, current
+   registration pins and five-minute lifetime. The signed statement contains
+   opaque identities, logical order and status. It carries no prose, provider
+   credentials, file paths, native handles or execution permission.
+
+An `assigned` turn has yet to claim delivery. Dispatch commits `uncertain`
+to SQLite before attempting input. `accepted` means the input channel
+accepted the write. `confirmed` records a matching root user message.
+Only the matched turn outcome yields `complete`, `failed` or `interrupted`.
+A terminal command can remain unconfirmed. After a disconnect, retain the
+draft and query `delivery` on the same computer using the turn ID or nonce.
+An identical duplicate returns the stored result. A different payload for
+the same turn is refused. Dispatch never retries a claimed write or moves it
+to another session. A crash between claiming and writing can therefore leave
+an undelivered, uncertain turn.
+
+Each destination orders a new assignment after the largest sequence it has
+seen. Concurrent independent turns sort by turn ID to break ties. When a
+newer peer receipt is known, a fresh receipt from that point or later is
+required to continue. A replica cannot supply a disconnected peer's private
+messages. `shared` indicates known peer participation and `current` identifies
+the latest known local session. Disconnected replicas may lack newer updates.
+
+Dispatch keeps `dispatch-conversations/history.db` beside the launch file
+inside an owner-only directory. It retains public turns, assignment metadata,
+submission digests and a local identity key across restarts. Protect the
+directory like the harness history. No automatic expiry applies to these
+local records. Temporary proofs expire independently. Removing the store
+loses the conversation links and delivery ledger.
 
 ### Launch choices
 
@@ -195,8 +260,15 @@ that authorization. Both calls use the same checks as an explicit resume.
 Only running Codex and Claude sessions with a known native ID qualify.
 Restoring keeps the original Dispatch ID and project. It launches no new
 turn and replays no input. Stopped agents, older records without a running
-marker and failed starts require manual resume. Shells and imported history
-are excluded. Set `"restart_agents": false` to keep manual resume only.
+marker and failed starts require manual resume. Shells and saved history
+without an explicit continuation are excluded. An adopted session requires
+its original owner's current grant. Set `"restart_agents": false` to keep
+manual resume only.
+
+With `remember_agents` off, ordinary launches and `send` retain no resume
+handle. Explicit `assign` and `adopt` retain a manual-only owner handle in
+`dispatch-conversations/continuations` when the native ID becomes known.
+These handles never authorize an automatic restart or a prompt retry.
 
 ### Discovery and host checks
 
@@ -333,10 +405,26 @@ delivery to the TUI still depends on the experimental server's routing.
 
 ### Existing conversations on a computer
 
-In App2, open the conversation menu and choose **Computer history**.
-The owner can read prior conversations without sending anything to the
-harness. The existing session picker still owns live sessions and explicit
-resume handles. A history reference cannot launch or resume an agent.
+In App2, open History. Reading prior conversations starts no process.
+The local index suppresses native copies of running or remembered sessions
+on the same profile. Each remaining row has an opaque `reference`,
+`resumable` and a reason when continuation is unavailable.
+
+Only an explicit `adopt` by a writer continues one of these references.
+Dispatch reopens the indexed file, checks its ownership, identity, activity
+and profile, and resolves the original project against the current launch
+list. The configured environment must select the profile explicitly. The
+route must identify one compatible unprofiled program. Archived copies,
+ambiguous routes, unfinished logs and files over 128 MiB stay readable.
+The request never supplies a native ID, path or command.
+
+Dispatch joins a matching managed process or passes the original native
+ID to the harness resume command. It does not attach to arbitrary external
+terminals. An external harness that ignores file locks may still be open
+after a completed turn. Finish work there before continuing. A successful
+continuation preserves published user and assistant text as local turns.
+The imported session and its live output remain private to that owner and
+registration, including through the older terminal methods.
 
 On Unix, `history` scans the selected profile's Codex sessions and archives
 and Claude Code project logs. Supply `CODEX_HOME` or `CLAUDE_CONFIG_DIR` in
@@ -359,9 +447,11 @@ offsets refer to that saved file and are independent of live events.
 
 The local stdio owner and Locus machine-key listener can use these reads.
 Other mounts default to disabled. App2 issues a separate signed history
-decision to the owner of both the group and registered computer, subject
-to current terminal read and write access. The Locus gate verifies the
-private channel and permission on each call.
+decision to the owner of both the group and registered computer. An
+explicit history grant plus terminal read permits browsing without input.
+Existing owner-writers keep access until a history policy is set. Locus
+rechecks the private route and live grant on each call. Continuing, assigning,
+submitting and replicating also require terminal write.
 
 ## Run it
 

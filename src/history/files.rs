@@ -23,6 +23,8 @@ pub(super) struct Entry {
     pub agent: Agent,
     pub archived: bool,
     pub updated: u64,
+    pub size: u64,
+    pub ambiguous: bool,
     path: Vec<OsString>,
     dev: u64,
     ino: u64,
@@ -44,10 +46,11 @@ fn folder(path: &Path) -> io::Result<File> {
     Ok(dir)
 }
 
-fn profile(programs: &Programs, agent: Agent) -> io::Result<File> {
+fn profile_root(programs: &Programs, agent: Agent) -> io::Result<PathBuf> {
     let (key, suffix) = match agent {
         Agent::Codex => ("CODEX_HOME", ".codex"),
         Agent::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
+        Agent::Jsonl => return Err(io::ErrorKind::NotFound.into()),
     };
     // An explicit launch HOME isolates this profile from the service environment.
     let home = programs.env.get("HOME");
@@ -62,7 +65,30 @@ fn profile(programs: &Programs, agent: Agent) -> io::Result<File> {
     if !root.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    folder(&root)
+    Ok(root)
+}
+
+fn profile(programs: &Programs, agent: Agent) -> io::Result<File> {
+    folder(&profile_root(programs, agent)?)
+}
+
+/// A changed profile root must never resume a previous account's native ID.
+pub(crate) fn profile_id(programs: &Programs, agent: Agent) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let root = profile_root(programs, agent).ok()?;
+    let mut h = Sha256::new();
+    h.update(agent.name());
+    h.update(root.as_os_str().as_encoded_bytes());
+    let path = format!("{:x}", h.finalize());
+    let dir = match folder(&root) {
+        Ok(dir) => dir,
+        // A first launch may create its configured profile after spawn.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(path),
+        Err(_) => return None,
+    };
+    let meta = dir.metadata().ok()?;
+    let identity = Sha256::digest(format!("{}:{}", meta.dev(), meta.ino()));
+    Some(format!("{path}:{identity:x}"))
 }
 
 impl Entry {
@@ -96,6 +122,7 @@ fn session_id(agent: Agent, name: &str) -> Option<&str> {
     let id = match agent {
         Agent::Codex if stem.starts_with("rollout-") => stem.get(stem.len().checked_sub(36)?..)?,
         Agent::Codex | Agent::Claude => stem,
+        Agent::Jsonl => return None,
     };
     valid(id).then_some(id)
 }
@@ -131,6 +158,7 @@ impl Scan<'_> {
             };
             if kind.is_dir() {
                 let descend = match agent {
+                    Agent::Jsonl => false,
                     Agent::Claude => path.len() == 1,
                     Agent::Codex => {
                         path.len() <= 3
@@ -179,6 +207,8 @@ impl Scan<'_> {
                 path: file,
                 reference,
                 updated,
+                size: m.len(),
+                ambiguous: false,
                 archived,
                 dev: m.dev(),
                 ino: m.ino(),
@@ -192,6 +222,7 @@ impl Scan<'_> {
         let folders: &[_] = match agent {
             Agent::Codex => &["sessions", "archived_sessions"],
             Agent::Claude => &["projects"],
+            Agent::Jsonl => return Ok(()),
         };
         for &name in folders {
             match folder(&fd_path(&root).join(name)) {
@@ -229,7 +260,16 @@ pub(super) fn discover(registry: &Registry) -> Index {
             .cmp(&a.updated)
             .then_with(|| a.reference.cmp(&b.reference))
     });
-    let mut seen = std::collections::HashSet::new();
-    rows.retain(|e| seen.insert((e.agent.name(), e.id.clone())));
+    let mut counts = std::collections::HashMap::new();
+    for e in rows.iter() {
+        *counts.entry((e.agent.name(), e.id.clone())).or_insert(0) += 1;
+    }
+    rows.retain_mut(|e| {
+        let Some(n) = counts.remove(&(e.agent.name(), e.id.clone())) else {
+            return false;
+        };
+        e.ambiguous = n > 1;
+        true
+    });
     scan.index
 }
