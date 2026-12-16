@@ -6,6 +6,7 @@ pub mod terminal;
 #[cfg(unix)] mod claude;
 #[cfg(unix)] mod codex;
 mod events;
+mod messages;
 mod images;
 mod options;
 mod programs;
@@ -221,6 +222,15 @@ pub mod dispatch {
         Gap { reason: String, from: Option<u64>, to: Option<u64>, dropped: Option<u64> },
     }
 
+    /// Chronological public items. Use previous as the next exclusive before
+    /// bound. Follow from cursor using events(id, after) for live updates.
+    pub struct MessagePage {
+        pub messages: Vec<AgentItem>,
+        pub previous: Option<u64>,
+        pub cursor: u64,
+        pub truncated: bool,
+    }
+
     /// The screen as it is now: enough for a renderer that starts empty to
     /// draw it.
     pub struct Snapshot {
@@ -426,6 +436,17 @@ pub mod dispatch {
             let log = self.registry.sessions.lock().unwrap().iter().find(|h| h.id == id)
                 .map(|h| h.log.clone()).ok_or(DispatchError::NotFound(id))?;
             log.read(after.unwrap_or(0))
+        }
+
+        fn chat_log(&self, id: String, started: u64) -> Result<Arc<EventLog>, DispatchError> {
+            self.registry.sessions.lock().unwrap().iter()
+                .find(|h| h.id == id && h.started == started)
+                .map(|h| h.log.clone()).ok_or(DispatchError::NotFound(id))
+        }
+
+        /// Return 1–30 public items strictly before an event offset.
+        pub fn messages(&self, id: String, started: u64, before: Option<u64>, limit: u32) -> Result<MessagePage, DispatchError> {
+            Ok(self.chat_log(id, started)?.page(before, limit))
         }
 
         /// A session's screen as it is now; an ended session's last screen.

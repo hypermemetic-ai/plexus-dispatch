@@ -62,6 +62,7 @@ pub(crate) struct EventLog {
 #[derive(Default)]
 struct State {
     records: VecDeque<(usize, Arc<AgentItem>)>,
+    history: crate::messages::History,
     bytes: usize,
     last: u64,
     active_turn: Option<String>,
@@ -220,7 +221,9 @@ impl EventLog {
             let (old, _) = state.records.pop_front().unwrap();
             state.bytes -= old;
         }
-        state.records.push_back((size, Arc::new(item)));
+        let item = Arc::new(item);
+        state.history.push(size, item.clone());
+        state.records.push_back((size, item));
         state.bytes += size;
         self.changed.send_replace(());
     }
@@ -228,6 +231,11 @@ impl EventLog {
     pub(crate) fn close(&self) {
         self.state.lock().unwrap().closed = true;
         self.changed.send_replace(());
+    }
+
+    pub(crate) fn page(&self, before: Option<u64>, limit: u32) -> crate::dispatch::MessagePage {
+        let state = self.state.lock().unwrap();
+        state.history.page(before, limit, state.last)
     }
 
     pub(crate) fn read(self: Arc<Self>, after: u64) -> Result<BoxStream<'static, AgentItem>, DispatchError> {

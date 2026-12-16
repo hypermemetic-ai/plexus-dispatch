@@ -12,7 +12,14 @@ use super::{AgentItem, AgentResponse as R, EventLog, Source, Status};
 
 async fn read(log: Arc<EventLog>) -> Vec<AgentItem> {
     log.close();
+    let mut page = log.page(None, 30);
+    let mut history = page.messages;
+    while let Some(previous) = page.previous {
+        page = log.page(Some(previous), 30);
+        history.splice(0..0, page.messages);
+    }
     let events = log.read(0).unwrap().collect::<Vec<_>>().await;
+    assert_eq!(serde_json::to_value(&history).unwrap(), serde_json::to_value(&events).unwrap());
     for (index, event) in events.iter().enumerate() {
         assert_eq!(event.offset, index as u64 + 1);
         let wire = serde_json::to_string(event).unwrap();
