@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::locus::LocusError;
+use crate::DispatchError;
 
 /// Machine-owned launch policy. Missing configuration admits no starts.
 #[derive(Debug, Default, Deserialize)]
@@ -97,15 +97,15 @@ impl Programs {
     }
 
     #[cfg(windows)]
-    pub(crate) fn folder(&self, dir: &Path) -> Result<(PathBuf,String),LocusError> {
+    pub(crate) fn folder(&self, dir: &Path) -> Result<(PathBuf,String),DispatchError> {
         // Windows has no descriptor-relative working directory for CreateProcess.
         // Restrict this build to desktop access until terminal launches can pin one.
-        Err(LocusError::Refused(format!("Native Windows terminal unavailable for {}",dir.display())))
+        Err(DispatchError::Refused(format!("Native Windows terminal unavailable for {}",dir.display())))
     }
 
     #[cfg(unix)]
-    pub(crate) fn folder(&self, dir: &Path) -> Result<(File, String), LocusError> {
-        let invalid = || LocusError::NoDirectory(dir.display().to_string());
+    pub(crate) fn folder(&self, dir: &Path) -> Result<(File, String), DispatchError> {
+        let invalid = || DispatchError::NoDirectory(dir.display().to_string());
         if !dir.is_absolute() {
             return Err(invalid());
         }
@@ -120,7 +120,7 @@ impl Programs {
         #[cfg(not(target_os="macos"))]
         let actual = std::fs::read_link(fd_path(&opened)).map_err(|_| invalid())?;
         if !self.folders.contains(&actual) {
-            return Err(LocusError::Refused("folder is not listed".into()));
+            return Err(DispatchError::Refused("folder is not listed".into()));
         }
         Ok((opened, actual.to_string_lossy().into_owned()))
     }

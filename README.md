@@ -1,17 +1,30 @@
-# Plexus Agent Terminal
+# Plexus Dispatch
 
-A locus controls services on a computer. This service manages Codex and Claude terminals. Existing clients continue to use the `locus.*` RPC routes.
+`plexus-dispatch` starts Claude Code or Codex on this computer, manages
+terminal sessions and streams structured events. A Locus host mounts
+Dispatch alongside other services for a paired browser. The standalone
+`plexus-dispatch` binary serves the same `dispatch.*` interface.
 
-A coding agent (Claude Code or Codex) started in a virtual terminal on this
-machine, its screen watched and typed into by a caller over Plexus. One
-activation, `locus`, written with `#[plexus::activation]` and served with one
-line of `main`.
+Create one `Dispatch` with the computer’s launch list. Mount it on each
+device’s Plexus server with a live write check. Each mount shares the
+same registry, so a reconnecting client can select a running session.
 
-It rewrites, on the fresh Plexus stack, the part of the older Locus
-(`../../plexus-zelij`: workspaces over the old Plexus RPC, zellij and tmux
-behind a `TerminalBackend` trait) that an agent needs: a named session in a
-terminal, its screen, its input. Tabs, panes, layouts, the compositor and
-recording are not carried over.
+```rust
+use plexus_dispatch::Dispatch;
+
+fn mount(
+    server: &mut plexus::Server,
+    dispatch: &Dispatch,
+    can_write: impl Fn() -> bool + Send + Sync + 'static,
+) {
+    plexus::serve(dispatch.with_write_access(can_write), server);
+}
+```
+
+`dispatch.start` returns a session. Use its ID to subscribe to
+`dispatch.events` and send input with `dispatch.write`. A write acknowledges
+the accepted byte count. The reply arrives on the event stream. To reconnect,
+pass the last applied event offset as `after`.
 
 ## The activation
 
@@ -23,6 +36,7 @@ recording are not carried over.
 | `watch` | `id`, `after?` | the screen now or events after an offset, then live output, resizes and exit |
 | `events` | `id`, `after?` | replay structured items after the offset and follow until the session ends |
 | `write` | `id`, `keys` (bytes) | number of bytes accepted |
+| `attach` | `id`, `image` (PNG, JPEG, GIF or WebP bytes) | path to the image for the lifetime of the session |
 | `type` | `id`, and bytes streamed in (`Input<Bytes>`) | how many bytes went in, when the input ends |
 | `resize` | `id`, `cols`, `rows` | `session` |
 | `stop` | `id` | `session`, once it has ended |
@@ -70,17 +84,18 @@ arguments locally. For example, after substituting the installed paths:
 }
 ```
 
-The standalone binary reads this file at startup from `LOCUS_CONFIG`.
+Set `PLEXUS_DISPATCH_CONFIG` to the launch file for the standalone binary.
+When unset, Dispatch tries `AGENT_TERMINAL_CONFIG`, then `LOCUS_CONFIG`.
+The Locus host continues to load `locus.json` from the computer’s data directory.
 An absent file or empty list disables launches. Both folder names are
 resolved by the machine and must match exactly. The child starts in the
 checked directory held open through spawn. Its initial environment is
 `SHELL=/bin/sh` plus the file's explicit values, including any override
-of `SHELL`. The integrated local relay supplies this same configuration
-through its own startup path.
+of `SHELL`.
 
 ### Launch choices
 
-`Locus::launch_choices()` supplies project folders and structured program
+`Dispatch::launch_choices()` supplies project folders and structured program
 names with their agent kind to an authorized picker. It omits program
 arguments, environment values, generic commands and session history.
 Callers must check read and write access before returning these choices.
@@ -96,7 +111,7 @@ a `gap` at the last lost offset, followed by the retained suffix. Oversized
 items and collector failures also produce gaps. Ended sessions replay to EOF.
 The older array form still starts a plain terminal with an empty event stream.
 
-For Claude, the agent terminal makes a session UUID, copies the bundled mod into a temporary
+For Claude, Dispatch makes a session UUID, copies the bundled mod into a temporary
 launch directory and checks that copy with the configured CLI's `plugin validate`
 under a temporary home. It passes the validated mod via `--plugin-dir`. Its HTTP receiver uses a
 private Unix socket and a per-launch bearer secret. The mod copies composer
@@ -106,7 +121,7 @@ contains an opaque reference whose contents the mod cannot read. The mod takes
 selected fields from hooks that also receive model inputs. A missed heartbeat
 appears as a gap while the screen remains available.
 
-If validation fails or the agent terminal cannot prepare the mod, it starts Claude using newline-delimited
+If validation fails or Dispatch cannot prepare the mod, it starts Claude using newline-delimited
 `stream-json` on stdin and stdout. A machine whose Claude installation blocks
 mods can list a program with `"screen": false` to select this mode at launch.
 Once an interactive session is running, missing check-ins leave the person in
@@ -120,7 +135,7 @@ item snapshots, so a late observer cannot reconstruct the original spacing or
 every earlier delta. Ambiguous overlap or an observer disconnect appears as a
 gap. Keyboard input and approval decisions stay in the TUI. In the 0.173.0
 schema, `requiredHumanApproval` allows pending requests to be replayed to a
-compatible client. Notification opt-outs apply only to notifications. The agent terminal
+compatible client. Notification opt-outs apply only to notifications. Dispatch
 omits the approval capability and ignores every inbound request ID. Approval
 delivery to the TUI still depends on the experimental server's routing.
 
@@ -134,23 +149,23 @@ and stdout, to the process that started it.
 
 ```sh
 cargo build
-target/debug/agent-terminal key ~/.plexus/keys/locus.key        # makes a key (0600) if absent; prints its principal
-target/debug/agent-terminal key ~/.plexus/keys/me.key           # the caller's
-AGENT_TERMINAL_CONFIG=/path/to/locus.json target/debug/agent-terminal --wss 127.0.0.1:4617 --key-file ~/.plexus/keys/locus.key --allow-key key:…me…
+target/debug/plexus-dispatch key ~/.plexus/keys/dispatch.key        # makes a key (0600) if absent; prints its principal
+target/debug/plexus-dispatch key ~/.plexus/keys/me.key           # the caller's
+PLEXUS_DISPATCH_CONFIG=/path/to/dispatch.json target/debug/plexus-dispatch --wss 127.0.0.1:4617 --key-file ~/.plexus/keys/dispatch.key --allow-key key:…me…
 ```
 
-With axon (`../axon`), pinned both ways:
+With both keys pinned, use Axon to connect.
 
 ```sh
-A="-P 4617 --key-file ~/.plexus/keys/me.key --server-key key:…locus…"
-axon $A locus start --kind claude --cwd ~/project
-axon $A -j locus watch --id 1 > watch.jsonl              # a frame a line, as it comes
-axon $A locus screen --id 1                              # the screen now, as text among its fields
-printf 'Reply with the single word: hello' > p; axon $A locus type --id 1 --input @p
-printf '\r' > enter; axon $A locus type --id 1 --input @enter
-axon $A locus type --id 1 --input -                      # type from stdin as it is read
-axon $A locus resize --id 1 --cols 80 --rows 24
-axon $A locus stop --id 1
+A="-P 4617 --key-file ~/.plexus/keys/me.key --server-key key:…dispatch…"
+axon $A dispatch start --kind claude --cwd ~/project
+axon $A -j dispatch watch --id 1 > watch.jsonl              # a frame a line, as it comes
+axon $A dispatch screen --id 1                              # the screen now, as text among its fields
+printf 'Reply with the single word: hello' > p; axon $A dispatch type --id 1 --input @p
+printf '\r' > enter; axon $A dispatch type --id 1 --input @enter
+axon $A dispatch type --id 1 --input -                      # type from stdin as it is read
+axon $A dispatch resize --id 1 --cols 80 --rows 24
+axon $A dispatch stop --id 1
 cargo run --example replay -- watch.jsonl                # draw a saved watch as a renderer would
 ```
 
@@ -176,7 +191,7 @@ Both remember the answer, so the question comes once per folder.
 
 - **The terminal is a PTY held in this process** (`portable-pty`), its
   output read on a thread of its own and drawn into a terminal model
-  (`vt100`, as the old Locus used), so "what is on the screen now" is
+  (`vt100`), so "what is on the screen now" is
   answered from memory, at once, with nothing outside to ask. It sits behind
   a small trait (`terminal::Terminal`, `terminal::Backend`: start, snapshot,
   watch, write, resize, stop), so a multiplexer could be put behind it.
@@ -200,6 +215,7 @@ Both remember the answer, so the question comes once per folder.
 
 ```sh
 cargo test --locked --test shell
+cargo test --locked --test claude_events generated_dispatch_client_resumes_a_cancelled_stream
 cargo test --locked --lib terminal::queries::tests
 ```
 
@@ -209,8 +225,8 @@ restrictions, actual child arguments and environment, streamed input
 during a downgrade, separate live and replay cursors, resize, process
 group cleanup and query replies.
 
-The relay's sealed browser channel and the owner's terminal share this
-activation on the machine. See the sibling [simple-relay README](../simple-relay/README.md).
+The Locus host shares the same Dispatch sessions between the owner’s
+terminal and the paired browser. See the sibling [simple-relay README](../simple-relay/README.md).
 
 Part of Plexus. This Linux backend uses `/proc` for process-group cleanup
 and directory descriptors.

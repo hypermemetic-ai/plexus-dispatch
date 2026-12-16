@@ -4,7 +4,7 @@ use std::io::Write;
 #[cfg(unix)] use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Mutex;
 
-use crate::locus::LocusError;
+use crate::DispatchError;
 
 pub(crate) const LIMIT: usize = 10 * 1024 * 1024;
 pub(crate) const SESSION_LIMIT: usize = 100 * 1024 * 1024;
@@ -32,22 +32,22 @@ pub(crate) fn kind(b: &[u8]) -> Option<&'static str> {
 }
 
 impl Images {
-    pub(crate) fn keep(&self, image: &[u8], kind: &str) -> Result<String, LocusError> {
+    pub(crate) fn keep(&self, image: &[u8], kind: &str) -> Result<String, DispatchError> {
         if image.len() > LIMIT {
-            return Err(LocusError::Refused("image is over 10 MB".into()));
+            return Err(DispatchError::Refused("image is over 10 MB".into()));
         }
-        let failed = |e: std::io::Error| LocusError::Failed(e.to_string());
+        let failed = |e: std::io::Error| DispatchError::Failed(e.to_string());
         let mut state = self.0.lock().unwrap();
         if matches!(*state, State::Empty) {
             // A tempfile directory is private to this user (0700).
-            let dir = tempfile::Builder::new().prefix("locus-images-").tempdir().map_err(failed)?;
+            let dir = tempfile::Builder::new().prefix("dispatch-images-").tempdir().map_err(failed)?;
             *state = State::Open { dir, count: 0, bytes: 0 };
         }
         let State::Open { dir, count, bytes } = &mut *state else {
-            return Err(LocusError::Ended("session".into()));
+            return Err(DispatchError::Ended("session".into()));
         };
         if *bytes + image.len() > SESSION_LIMIT {
-            return Err(LocusError::Refused("session holds 100 MB of images".into()));
+            return Err(DispatchError::Refused("session holds 100 MB of images".into()));
         }
         let path = dir.path().join(format!("image-{}.{kind}", *count + 1));
         let mut opts=OpenOptions::new();
@@ -60,7 +60,7 @@ impl Images {
             return Err(failed(e));
         }
         *bytes += image.len();
-        path.into_os_string().into_string().map_err(|_| LocusError::Failed("image path is not text".into()))
+        path.into_os_string().into_string().map_err(|_| DispatchError::Failed("image path is not text".into()))
     }
 
     pub(crate) fn close(&self) {

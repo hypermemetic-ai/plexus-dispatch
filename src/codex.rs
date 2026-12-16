@@ -35,7 +35,7 @@ pub(crate) struct Codex {
 
 pub(crate) fn prepare(spec: &mut Spec, log: Arc<EventLog>) -> io::Result<Codex> {
     let directory = tempfile::Builder::new()
-        .prefix("locus-codex-")
+        .prefix("dispatch-")
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()?;
     let socket = directory.path().join("rpc.sock");
@@ -85,7 +85,7 @@ pub(crate) fn prepare(spec: &mut Spec, log: Arc<EventLog>) -> io::Result<Codex> 
     let stopping = guard.stopping.clone();
     guard.reader = Some(
         thread::Builder::new()
-            .name("locus-codex".into())
+            .name("dispatch-codex".into())
             .spawn(move || observe(&socket, stopping, log))?,
     );
     spec.argv.extend(["--remote".into(), address]);
@@ -211,7 +211,7 @@ impl Client {
     ) -> io::Result<()> {
         self.call(
             "initialize",
-            json!({"clientInfo":{"name":"locus-reader","version":"1"},
+            json!({"clientInfo":{"name":"dispatch-reader","version":"1"},
             "capabilities":{"experimentalApi":true}}),
         )?;
         self.send(json!({"method":"initialized"}))?;

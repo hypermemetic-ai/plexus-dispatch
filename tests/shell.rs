@@ -5,10 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use agent_terminal::Programs;
-use agent_terminal::locus::Locus;
-use agent_terminal::terminal::pty::{Pty, in_session};
-use plexus::{Connection, Serve, Server, pair};
+use plexus_dispatch::{Dispatch, Programs};
+use plexus_dispatch::terminal::pty::{Pty, in_session};
+use plexus::{Connection, Server, pair};
 use serde_json::{Value, json};
 
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -16,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Fixture {
     temp: tempfile::TempDir,
-    locus: Locus,
+    dispatch: Dispatch,
 }
 
 impl Fixture {
@@ -34,7 +33,7 @@ impl Fixture {
             "env": {"TERM": "xterm-256color"}
         }).to_string()).unwrap();
         let programs = Programs::load(&path).unwrap();
-        Self { temp, locus: Locus::new(Box::new(Pty), programs) }
+        Self { temp, dispatch: Dispatch::new(Box::new(Pty), programs) }
     }
 
     fn dir(&self) -> &str {
@@ -42,9 +41,9 @@ impl Fixture {
     }
 }
 
-fn connect(locus: Locus) -> Connection {
+fn connect(dispatch: Dispatch) -> Connection {
     let mut server = Server::new();
-    locus.serve(&mut server, "locus");
+    plexus::serve(dispatch, &mut server);
     let (a, b) = pair();
     tokio::spawn(Arc::new(server).serve(b));
     let (conn, driving) = Connection::new(a, None);
@@ -57,7 +56,7 @@ fn parse(raw: &plexus::Raw) -> Value {
 }
 
 async fn call(conn: &Connection, method: &str, params: Value) -> Value {
-    parse(&conn.call(&format!("locus.{method}"), params).await.unwrap_or_else(|e| panic!("{method}: {e}")))
+    parse(&conn.call(&format!("dispatch.{method}"), params).await.unwrap_or_else(|e| panic!("{method}: {e}")))
 }
 
 async fn start(conn: &Connection, dir: &str) -> Value {
@@ -66,7 +65,7 @@ async fn start(conn: &Connection, dir: &str) -> Value {
 
 async fn type_(conn: &Connection, id: &str, keys: &str) {
     let chunk = plexus::bytes::Bytes::copy_from_slice(keys.as_bytes());
-    let sent = conn.call_with_byte_input("locus.type", json!({ "id": id }), futures::stream::iter([Ok(chunk)])).await.unwrap();
+    let sent = conn.call_with_byte_input("dispatch.type", json!({ "id": id }), futures::stream::iter([Ok(chunk)])).await.unwrap();
     assert_eq!(parse(&sent), json!(keys.len()));
 }
 
@@ -81,7 +80,7 @@ struct Watch {
 
 impl Watch {
     async fn open(conn: &Connection, id: &str) -> Watch {
-        let mut frames = conn.stream("locus.watch", json!({ "id": id })).unwrap();
+        let mut frames = conn.stream("dispatch.watch", json!({ "id": id })).unwrap();
         let first = parse(&frames.next().await.unwrap().unwrap());
         let snap = first.get("screen").unwrap_or_else(|| panic!("the first item is the screen: {first}"));
         let mut screen = vt100::Parser::new(snap["rows"].as_u64().unwrap() as u16, snap["cols"].as_u64().unwrap() as u16, 0);
@@ -136,7 +135,7 @@ fn gone(pid: u64) -> bool {
 #[tokio::test(flavor = "current_thread")]
 async fn start_type_watch_late_resize_stop() {
     let fixture = Fixture::new();
-    let conn = connect(fixture.locus.clone());
+    let conn = connect(fixture.dispatch.clone());
     let d = fixture.dir();
     let session = start(&conn, d).await;
     let id = session["id"].as_str().unwrap().to_owned();
@@ -192,14 +191,14 @@ async fn start_type_watch_late_resize_stop() {
     let last = Watch::open(&conn, &id).await;
     assert!(last.text().contains("30 100"), "{}", last.text());
     last.ends().await;
-    let e = conn.call("locus.resize", json!({ "id": id, "cols": 90, "rows": 20 })).await.unwrap_err();
+    let e = conn.call("dispatch.resize", json!({ "id": id, "cols": 90, "rows": 20 })).await.unwrap_err();
     assert_eq!(e.code(), Some("ended"), "{e}");
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_program_that_exits_is_reported() {
     let fixture = Fixture::new();
-    let conn = connect(fixture.locus.clone());
+    let conn = connect(fixture.dispatch.clone());
     let session = start(&conn, fixture.dir()).await;
     let id = session["id"].as_str().unwrap().to_owned();
     let mut watch = Watch::open(&conn, &id).await;
@@ -210,14 +209,14 @@ async fn a_program_that_exits_is_reported() {
     let listed = call(&conn, "sessions", json!({})).await;
     assert_eq!((listed[0]["alive"].clone(), listed[0]["exit-code"].clone()), (json!(false), json!(3)));
     assert!(call(&conn, "screen", json!({ "id": id })).await["text"].as_str().unwrap().contains("last-words"));
-    let e = conn.call_with_byte_input("locus.type", json!({ "id": id }), futures::stream::iter([Ok(plexus::bytes::Bytes::from_static(b"x"))])).await.unwrap_err();
+    let e = conn.call_with_byte_input("dispatch.type", json!({ "id": id }), futures::stream::iter([Ok(plexus::bytes::Bytes::from_static(b"x"))])).await.unwrap_err();
     assert_eq!(e.code(), Some("ended"), "{e}");
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn two_sessions_listed_and_refusals() {
     let fixture = Fixture::new();
-    let conn = connect(fixture.locus.clone());
+    let conn = connect(fixture.dispatch.clone());
     let d = fixture.dir();
     start(&conn, d).await;
     let second = fixture.temp.path().join("second");
@@ -228,17 +227,17 @@ async fn two_sessions_listed_and_refusals() {
     assert_eq!((listed[1]["name"].clone(), listed[1]["cols"].clone(), listed[1]["rows"].clone()), (json!("second"), json!(120), json!(40)));
 
     // A program name missing from the machine list is refused.
-    let e = conn.call("locus.start", json!({ "kind": "emacs", "cwd": "/tmp" })).await.unwrap_err();
+    let e = conn.call("dispatch.start", json!({ "kind": "emacs", "cwd": "/tmp" })).await.unwrap_err();
     assert_eq!(e.code(), Some("refused"), "{e}");
-    let e = conn.call("locus.start", json!({ "kind": "claude", "cwd": "relative" })).await.unwrap_err();
+    let e = conn.call("dispatch.start", json!({ "kind": "claude", "cwd": "relative" })).await.unwrap_err();
     assert_eq!(e.code(), Some("no-directory"), "{e}");
-    let e = conn.call("locus.start", json!({ "kind": "claude", "cwd": "/tmp", "cols": 5 })).await.unwrap_err();
+    let e = conn.call("dispatch.start", json!({ "kind": "claude", "cwd": "/tmp", "cols": 5 })).await.unwrap_err();
     assert_eq!(e.code(), Some("bad-size"), "{e}");
     assert_eq!(call(&conn, "sessions", json!({})).await.as_array().unwrap().len(), 2);
 
-    let e = conn.call("locus.screen", json!({ "id": "99" })).await.unwrap_err();
+    let e = conn.call("dispatch.screen", json!({ "id": "99" })).await.unwrap_err();
     assert_eq!(e.code(), Some("not-found"), "{e}");
-    let missing: Vec<_> = conn.stream("locus.watch", json!({ "id": "99" })).unwrap().map(|f| parse(&f.unwrap())).collect().await;
+    let missing: Vec<_> = conn.stream("dispatch.watch", json!({ "id": "99" })).unwrap().map(|f| parse(&f.unwrap())).collect().await;
     assert_eq!(missing, vec![json!({ "missing": "99" })]);
 
     for s in call(&conn, "sessions", json!({})).await.as_array().unwrap() {
@@ -251,7 +250,7 @@ async fn a_cursor_query_is_answered() {
     // A program that asks where the cursor is and waits for the answer, as
     // the agents' interfaces do, gets one with nobody at the terminal.
     let fixture = Fixture::new();
-    let conn = connect(fixture.locus.clone());
+    let conn = connect(fixture.dispatch.clone());
     let session = start(&conn, fixture.dir()).await;
     let id = session["id"].as_str().unwrap().to_owned();
     let mut watch = Watch::open(&conn, &id).await;
@@ -269,7 +268,7 @@ async fn unlisted_program_and_canonical_folder_start_nothing() {
     let root = fixture.temp.path();
     let outside = tempfile::tempdir().unwrap();
     symlink(outside.path(), root.join("escape")).unwrap();
-    let conn = connect(fixture.locus.clone());
+    let conn = connect(fixture.dispatch.clone());
     let executable = root.join("standin");
     for (kind, cwd) in [
         ("absent", root.to_path_buf()),
@@ -278,12 +277,12 @@ async fn unlisted_program_and_canonical_folder_start_nothing() {
         ("claude", root.join("escape")),
         ("claude", root.join("second/../..")),
     ] {
-        let err = conn.call("locus.start", json!({ "kind": kind, "cwd": cwd })).await.unwrap_err();
+        let err = conn.call("dispatch.start", json!({ "kind": kind, "cwd": cwd })).await.unwrap_err();
         assert_eq!(err.code(), Some("refused"), "{err}");
     }
     let empty = Programs::load(&root.join("absent.json")).unwrap();
-    let disabled = connect(Locus::new(Box::new(Pty), empty));
-    let err = disabled.call("locus.start", json!({ "kind": "claude", "cwd": root })).await.unwrap_err();
+    let disabled = connect(Dispatch::new(Box::new(Pty), empty));
+    let err = disabled.call("dispatch.start", json!({ "kind": "claude", "cwd": root })).await.unwrap_err();
     assert_eq!(err.code(), Some("refused"));
     assert_eq!(call(&conn, "sessions", json!({})).await, json!([]));
     assert_eq!(call(&disabled, "sessions", json!({})).await, json!([]));
@@ -293,7 +292,7 @@ async fn unlisted_program_and_canonical_folder_start_nothing() {
     for extra in ["args", "env"] {
         let mut request = json!({"kind":"claude", "cwd":root});
         request[extra] = json!(["untrusted"]);
-        let err = conn.call("locus.start", request).await.unwrap_err();
+        let err = conn.call("dispatch.start", request).await.unwrap_err();
         assert_eq!(err.code(), Some("invalid-params"));
     }
     assert!(!root.join("starts").exists());
@@ -317,17 +316,17 @@ async fn unlisted_program_and_canonical_folder_start_nothing() {
 #[tokio::test(flavor = "current_thread")]
 async fn watch_only_denies_mutations_and_rechecks_an_open_input() {
     let fixture = Fixture::new();
-    let owner = connect(fixture.locus.clone());
+    let owner = connect(fixture.dispatch.clone());
     let allowed = Arc::new(AtomicBool::new(true));
     let checked = allowed.clone();
-    let device = connect(fixture.locus.with_write_access(move || checked.load(Ordering::SeqCst)));
+    let device = connect(fixture.dispatch.with_write_access(move || checked.load(Ordering::SeqCst)));
     let session = start(&owner, fixture.dir()).await;
     let id = session["id"].as_str().unwrap();
     let mut screen = Watch::open(&device, id).await;
     screen.shows("ready").await;
 
     let (tx, input) = futures::channel::mpsc::unbounded();
-    let typing = tokio::spawn(device.call_with_byte_input("locus.type", json!({"id": id}), input));
+    let typing = tokio::spawn(device.call_with_byte_input("dispatch.type", json!({"id": id}), input));
     tx.unbounded_send(Ok(plexus::bytes::Bytes::from_static(b"before\r"))).unwrap();
     screen.shows("received=before").await;
     allowed.store(false, Ordering::SeqCst);
@@ -341,7 +340,7 @@ async fn watch_only_denies_mutations_and_rechecks_an_open_input() {
         ("resize", json!({"id":id,"cols":50,"rows":20})),
         ("stop", json!({"id":id})),
     ] {
-        let e = device.call(&format!("locus.{method}"), args).await.unwrap_err();
+        let e = device.call(&format!("dispatch.{method}"), args).await.unwrap_err();
         assert_eq!(e.code(), Some("refused"), "{e}");
     }
     type_(&owner, id, "after\r").await;
@@ -354,7 +353,7 @@ async fn watch_only_denies_mutations_and_rechecks_an_open_input() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_late_reader_can_resume_the_same_log_by_offset() {
     let fixture = Fixture::new();
-    let conn = connect(fixture.locus.clone());
+    let conn = connect(fixture.dispatch.clone());
     let session = start(&conn, fixture.dir()).await;
     let id = session["id"].as_str().unwrap();
     let mut live = Watch::open(&conn, id).await;
@@ -369,7 +368,7 @@ async fn a_late_reader_can_resume_the_same_log_by_offset() {
     live.ends().await;
 
     let read = |after| {
-        conn.stream("locus.watch", json!({"id":id,"after":after})).unwrap()
+        conn.stream("dispatch.watch", json!({"id":id,"after":after})).unwrap()
             .map(|item| parse(&item.unwrap())).collect::<Vec<_>>()
     };
     let all = read(0).await;
@@ -388,7 +387,7 @@ async fn a_late_reader_can_resume_the_same_log_by_offset() {
 #[tokio::test(flavor = "current_thread")]
 async fn unmarked_program_has_no_structured_items_even_with_an_agent_name() {
     let fixture = Fixture::new();
-    let conn = connect(fixture.locus.clone());
+    let conn = connect(fixture.dispatch.clone());
     for name in ["claude", "codex"] {
         let session = call(&conn, "start", json!({"kind":name,"cwd":fixture.dir()})).await;
         let id = session["id"].as_str().unwrap();
@@ -398,7 +397,7 @@ async fn unmarked_program_has_no_structured_items_even_with_an_agent_name() {
         screen.shows("ARGS=").await;
         assert!(!screen.text().contains("--plugin-dir") && !screen.text().contains("--remote"));
         assert!(screen.text().contains("ENV=SHELL=/bin/sh|TERM=xterm-256color"));
-        let mut items = conn.stream("locus.events", json!({"id":id})).unwrap();
+        let mut items = conn.stream("dispatch.events", json!({"id":id})).unwrap();
         assert!(tokio::time::timeout(Duration::from_secs(1), items.next()).await.unwrap().is_none());
         call(&conn, "stop", json!({"id":id})).await;
     }
@@ -420,9 +419,9 @@ fn launch_choices_exclude_plain_programs_credentials_and_arguments() {
             "folders":[&root]
         }).to_string()
     ).unwrap();
-    let locus = Locus::new(Box::new(Pty), Programs::load(&path).unwrap());
+    let dispatch = Dispatch::new(Box::new(Pty), Programs::load(&path).unwrap());
     assert_eq!(
-        json!(locus.launch_choices()),
+        json!(dispatch.launch_choices()),
         json!({"folders":[root],"agents":{"studio":"claude"}})
     );
 }

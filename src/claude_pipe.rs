@@ -1,5 +1,5 @@
-//! The explicitly screenless Claude mode. Input still uses locus.write/type:
-//! a submitted line becomes one user message on the same process's stdin.
+//! The screenless Claude mode accepts input via dispatch.write and dispatch.type.
+//! Each submitted line becomes one user message on the same process's stdin.
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, Stdio};
@@ -55,16 +55,16 @@ pub(crate) fn headless(spec: Spec, log: Arc<EventLog>) -> io::Result<Box<dyn Ter
     let (input, rx) = mpsc::sync_channel(16);
     let state = Arc::new(Mutex::new(State { status: Status::Running, input: Some(input), on_exit: vec![] }));
     let writing = log.clone();
-    std::thread::Builder::new().name("locus-claude-input".into())
+    std::thread::Builder::new().name("dispatch-claude-input".into())
         .spawn(move || { let _ = write_lines(stdin, rx, &writing); })?;
-    let reader = std::thread::Builder::new().name("locus-claude-output".into())
+    let reader = std::thread::Builder::new().name("dispatch-claude-output".into())
         .spawn(move || {
             if read_lines(BufReader::new(stdout), &log).is_err() {
                 log.push("gap", json!({"reason":"Claude stream-json read failed; items may be missing"}));
             }
         })?;
     let waiting = state.clone();
-    std::thread::Builder::new().name("locus-claude-wait".into()).spawn(move || {
+    std::thread::Builder::new().name("dispatch-claude-wait".into()).spawn(move || {
         let exit = running.0.wait().ok();
         end_all(pid, libc::SIGKILL);
         let _ = reader.join();

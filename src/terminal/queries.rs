@@ -149,7 +149,7 @@ impl Scanner {
 }
 
 /// A physical terminal displaying the PTY must not send another answer to
-/// requests locus already answered. Hold only the unfinished escape sequence
+/// requests Dispatch already answered. Hold only the unfinished escape sequence
 /// between chunks. Other escape sequences pass through byte-for-byte.
 #[derive(Default)]
 pub struct DisplayFilter {

@@ -1,15 +1,16 @@
-//! `agent-terminal`: the activation as this process.
+//! `plexus-dispatch`: the activation as this process.
 //!
 //! ```text
-//! agent-terminal --wss 127.0.0.1:PORT --key-file KEY --allow-key PRINCIPAL...   pinned TLS, loopback only
-//! agent-terminal                                                              over stdin and stdout
-//! agent-terminal key PATH                                                     make a key file (if absent), print its principal
+//! plexus-dispatch --wss 127.0.0.1:PORT --key-file KEY --allow-key PRINCIPAL...   pinned TLS, loopback only
+//! plexus-dispatch                                                              over stdin and stdout
+//! plexus-dispatch key PATH                                                     make a key file (if absent), print its principal
 //! ```
 //!
 //! A plain `--ws` is refused: a WebSocket on loopback is open to every
 //! program on this machine and to any web page its browser loads, and this
 //! one starts programs and types into them.
 
+use plexus_dispatch::{Dispatch, Programs, terminal::pty::Pty};
 use std::io;
 use std::net::SocketAddr;
 
@@ -21,7 +22,7 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("agent-terminal: {e}");
+            eprintln!("plexus-dispatch: {e}");
             std::process::ExitCode::from(if e.kind() == io::ErrorKind::InvalidInput { 2 } else { 1 })
         }
     }
@@ -30,17 +31,17 @@ fn main() -> std::process::ExitCode {
 fn run() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("key") {
-        let [_, path] = &args[..] else { return Err(refuse("usage: agent-terminal key PATH")) };
+        let [_, path] = &args[..] else { return Err(refuse("usage: plexus-dispatch key PATH")) };
         return key(path);
     }
     let mut words = args.iter();
     while let Some(flag) = words.next() {
         match flag.as_str() {
-            "--ws" => return Err(refuse("agent-terminal listens only with --wss and --allow-key: a plain WebSocket would let anything on this machine, a web page included, start programs")),
+            "--ws" => return Err(refuse("plexus-dispatch listens only with --wss and --allow-key: a plain WebSocket would let anything on this machine, a web page included, start programs")),
             "--wss" => {
                 let addr: SocketAddr = words.next().and_then(|a| a.parse().ok()).ok_or_else(|| refuse("--wss takes 127.0.0.1:PORT"))?;
                 if !addr.ip().is_loopback() {
-                    return Err(refuse(format!("agent-terminal listens on loopback only, not {addr}")));
+                    return Err(refuse(format!("plexus-dispatch listens on loopback only, not {addr}")));
                 }
             }
             _ => {
@@ -48,8 +49,13 @@ fn run() -> io::Result<()> {
             }
         }
     }
-    let programs = std::env::var_os("AGENT_TERMINAL_CONFIG").or_else(|| std::env::var_os("LOCUS_CONFIG")).map(|p| agent_terminal::Programs::load(p.as_ref())).transpose()?.unwrap_or_default();
-    plexus::main(agent_terminal::AgentTerminal::new(Box::new(agent_terminal::terminal::pty::Pty), programs))
+    let programs = std::env::var_os("PLEXUS_DISPATCH_CONFIG")
+        .or_else(|| std::env::var_os("AGENT_TERMINAL_CONFIG"))
+        .or_else(|| std::env::var_os("LOCUS_CONFIG"))
+        .map(|p| Programs::load(p.as_ref()))
+        .transpose()?
+        .unwrap_or_default();
+    plexus::main(Dispatch::new(Box::new(Pty), programs))
 }
 
 /// A new Ed25519 seed written to `path` (0600) unless a key is there, and

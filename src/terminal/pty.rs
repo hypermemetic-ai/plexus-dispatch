@@ -239,7 +239,7 @@ impl Session {
             }),
         });
 
-        std::thread::Builder::new().name("locus-write".into()).spawn(move || {
+        std::thread::Builder::new().name("dispatch-write".into()).spawn(move || {
             for bytes in keys {
                 if writer.write_all(&bytes).and_then(|()| writer.flush()).is_err() {
                     break;
@@ -249,7 +249,7 @@ impl Session {
 
         let (drained, drain) = std_mpsc::channel::<()>();
         let reading = shared.clone();
-        std::thread::Builder::new().name("locus-read".into()).spawn(move || {
+        std::thread::Builder::new().name("dispatch-read".into()).spawn(move || {
             let mut buf = vec![0u8; RECORD_BYTES];
             loop {
                 let n = match read_record(&mut reader, &mut buf) {
@@ -279,7 +279,7 @@ impl Session {
         })?;
 
         let waiting = shared.clone();
-        std::thread::Builder::new().name("locus-wait".into()).spawn(move || {
+        std::thread::Builder::new().name("dispatch-wait".into()).spawn(move || {
             let status = match child.wait() {
                 Ok(s) => match s.signal() {
                     Some(signal) => Status::Ended { code: None, signal: Some(signal.to_owned()) },
@@ -398,7 +398,7 @@ impl Terminal for Session {
             end_all(pid, libc::SIGHUP);
             end_all(pid, libc::SIGTERM);
             let shared = self.shared.clone();
-            let _ = std::thread::Builder::new().name("locus-stop".into()).spawn(move || {
+            let _ = std::thread::Builder::new().name("dispatch-stop".into()).spawn(move || {
                 let deadline = std::time::Instant::now() + GRACE;
                 while std::time::Instant::now() < deadline {
                     if !matches!(shared.lock().status, Status::Running) {

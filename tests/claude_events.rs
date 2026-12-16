@@ -3,14 +3,15 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
-use agent_terminal::locus::{AgentItem, Locus, Session};
-use agent_terminal::terminal::pty::Pty;
-use agent_terminal::Programs;
+use plexus::PeerInterface;
+use plexus_dispatch::dispatch::{AgentItem, Session};
+use plexus_dispatch::terminal::pty::Pty;
+use plexus_dispatch::{Dispatch, Programs};
 use serde_json::{Value, json};
 
 struct Fixture {
     files: tempfile::TempDir,
-    locus: Locus,
+    dispatch: Dispatch,
 }
 fn node() -> PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").unwrap())
@@ -30,18 +31,18 @@ impl Fixture {
                 "ordinary": argv
             }
         }).to_string()).unwrap();
-        Self { files, locus: Locus::new(Box::new(Pty), Programs::load(&config).unwrap()) }
+        Self { files, dispatch: Dispatch::new(Box::new(Pty), Programs::load(&config).unwrap()) }
     }
     async fn start(&self, kind: &str) -> Session {
-        self.locus.start(kind.into(), self.files.path().to_string_lossy().into_owned(), None, None, None).await.unwrap()
+        self.dispatch.start(kind.into(), self.files.path().to_string_lossy().into_owned(), None, None, None).await.unwrap()
     }
     fn write(&self, id: &str, text: &str) {
-        self.locus.write(id.into(), text.as_bytes().to_vec()).unwrap();
+        self.dispatch.write(id.into(), text.as_bytes().to_vec()).unwrap();
     }
     async fn screen_shows(&self, id: &str, text: &str) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let screen = self.locus.screen(id.into()).unwrap().text;
+            let screen = self.dispatch.screen(id.into()).unwrap().text;
             if screen.contains(text) { break }
             assert!(tokio::time::Instant::now() < deadline, "expected {text} in {screen}");
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -54,11 +55,52 @@ async fn next(stream: &mut (impl Stream<Item = AgentItem> + Unpin)) -> AgentItem
 fn data(item: &AgentItem) -> Value { serde_json::from_str(&item.data.0).unwrap() }
 
 #[tokio::test]
+async fn generated_dispatch_client_resumes_a_cancelled_stream() {
+    let f = Fixture::new();
+    let mut server = plexus::Server::new();
+    plexus::serve(f.dispatch, &mut server);
+    let (wire, incoming) = plexus::pair();
+    tokio::spawn(std::sync::Arc::new(server).serve(incoming));
+    let (conn, driver) = plexus::Connection::new(wire, Some(Dispatch::HASH));
+    tokio::spawn(driver);
+
+    assert_eq!(Dispatch::NAMESPACE, "dispatch");
+    let ir = conn.call("dispatch._ir", json!({})).await.unwrap();
+    let ir: Value = serde_json::from_str(ir.get()).unwrap();
+    assert_eq!(ir["activation"], Dispatch::NAMESPACE);
+    assert_eq!(ir["hash"], Dispatch::HASH);
+
+    let client = Dispatch::client(conn);
+    let cwd = f.files.path().to_string_lossy().into_owned();
+    let session = client.start("pipe".into(), cwd, None, None, None).await.unwrap();
+    let id = session.id;
+    let mut stream = client.events(id.clone(), None).unwrap().map(Result::unwrap);
+    let written = client.write(id.clone(), b"one\n".to_vec()).await.unwrap();
+    assert_eq!(written, 4);
+    let first = next(&mut stream).await;
+    assert_eq!(first.kind, "user");
+    drop(stream);
+
+    let mut resumed = client.events(id.clone(), Some(first.offset)).unwrap().map(Result::unwrap);
+    let mut text = String::new();
+    for (n, kind) in ["turn-start", "text", "text", "turn-end"].into_iter().enumerate() {
+        let item = next(&mut resumed).await;
+        assert_eq!(item.session, id);
+        assert_eq!(item.offset, first.offset + n as u64 + 1);
+        assert_eq!(item.kind, kind);
+        if kind == "text" { text.push_str(data(&item)["event"]["delta"]["text"].as_str().unwrap()); }
+    }
+    assert_eq!(text, "one");
+    assert!(!client.stop(id).await.unwrap().alive);
+    assert!(tokio::time::timeout(Duration::from_secs(5), resumed.next()).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn claude_live_screen_tool_and_offset_replay() {
     let f = Fixture::new();
     let id = f.start("screen").await.id;
     f.screen_shows(&id, "observer ready").await;
-    let mut stream = Box::pin(f.locus.events(id.clone(), None).unwrap());
+    let mut stream = Box::pin(f.dispatch.events(id.clone(), None).unwrap());
     f.write(&id, "ask\r");
     for (offset, kind) in [(1, "user"), (2, "turn-start"), (3, "text")] {
         let item = next(&mut stream).await;
@@ -67,11 +109,11 @@ async fn claude_live_screen_tool_and_offset_replay() {
         if kind == "text" { assert_eq!(data(&item)["chunk"]["text"], "first word"); }
     }
     f.screen_shows(&id, "first word").await;
-    assert!(!f.locus.screen(id.clone()).unwrap().text.contains("last word"));
+    assert!(!f.dispatch.screen(id.clone()).unwrap().text.contains("last word"));
     drop(stream);
     f.write(&id, "continue\r");
     f.screen_shows(&id, "last word").await;
-    let mut resumed = Box::pin(f.locus.events(id.clone(), Some(3)).unwrap());
+    let mut resumed = Box::pin(f.dispatch.events(id.clone(), Some(3)).unwrap());
     let mut tail = Vec::new();
     for kind in ["thinking", "tool", "tool", "tool", "unknown", "text", "tool", "turn-end"] {
         let item = next(&mut resumed).await;
@@ -86,7 +128,7 @@ async fn claude_live_screen_tool_and_offset_replay() {
     assert_eq!(tail[4]["chunk"]["any"], json!([1, 2]));
     assert_eq!(tail[5]["chunk"]["text"], "last word");
     assert_eq!(tail[6]["tool_response"]["stdout"], "demo");
-    f.locus.stop(id.clone()).await.unwrap();
+    f.dispatch.stop(id.clone()).await.unwrap();
     assert!(resumed.next().await.is_none());
 }
 
@@ -97,9 +139,9 @@ async fn missing_collector_reports_loss_while_screen_continues() {
     f.screen_shows(&id, "observer ready").await;
     f.write(&id, "disconnect\rask\rcontinue\r");
     f.screen_shows(&id, "last word").await;
-    let screen = f.locus.screen(id.clone()).unwrap().text;
+    let screen = f.dispatch.screen(id.clone()).unwrap().text;
     assert!(!screen.contains("receiver gone"));
-    let mut stream = Box::pin(f.locus.events(id.clone(), None).unwrap());
+    let mut stream = Box::pin(f.dispatch.events(id.clone(), None).unwrap());
     let gap = next(&mut stream).await;
     assert_eq!(gap.kind, "gap");
     assert!(data(&gap)["reason"].as_str().unwrap().contains("not checked in"));
@@ -108,7 +150,7 @@ async fn missing_collector_reports_loss_while_screen_continues() {
     let gap = next(&mut stream).await;
     assert_eq!(gap.kind, "gap");
     assert_eq!(data(&gap)["dropped"], 11);
-    f.locus.stop(id).await.unwrap();
+    f.dispatch.stop(id).await.unwrap();
 }
 
 #[tokio::test]
@@ -119,7 +161,7 @@ async fn screenless_two_turns_share_one_stream_json_process() {
 async fn check_two_turns(kind: &str) {
     let f = Fixture::new();
     let s = f.start(kind).await;
-    let mut stream = Box::pin(f.locus.events(s.id.clone(), None).unwrap());
+    let mut stream = Box::pin(f.dispatch.events(s.id.clone(), None).unwrap());
     let mut sid = None;
     for (prompt, answer) in [("one", "one"), ("two", "onetwo")] {
         f.write(&s.id, prompt);
@@ -140,7 +182,7 @@ async fn check_two_turns(kind: &str) {
         assert_eq!(text, answer);
     }
     assert!(!s.screen);
-    f.locus.stop(s.id.clone()).await.unwrap();
+    f.dispatch.stop(s.id.clone()).await.unwrap();
     assert!(stream.next().await.is_none());
 }
 
@@ -152,21 +194,21 @@ async fn ordinary_claude_launch_inherits_no_capture_or_setting() {
     f.screen_shows(&marked.id, "observer ready").await;
     let plain = f.start("ordinary").await;
     f.screen_shows(&plain.id, "ordinary launch").await;
-    assert!(f.locus.events(plain.id, None).unwrap().boxed().next().await.is_none());
-    // Starting the stand-in outside locus should also see its own environment.
+    assert!(f.dispatch.events(plain.id, None).unwrap().boxed().next().await.is_none());
+    // Starting the stand-in outside Dispatch should also see its own environment.
     let standalone = std::process::Command::new(node()).arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/claude_standin.mjs"))
         .current_dir(f.files.path()).output().unwrap();
     assert!(standalone.status.success());
     assert_eq!(standalone.stdout, b"ordinary launch\n");
     assert_eq!(std::fs::read(f.files.path().join("locus.json")).unwrap(), config);
     assert_eq!(std::fs::read_dir(f.files.path()).unwrap().count(), 1);
-    f.locus.stop(marked.id).await.unwrap();
+    f.dispatch.stop(marked.id).await.unwrap();
 }
 
 #[tokio::test]
 async fn a_collector_that_cannot_bind_falls_back_before_starting_claude() {
     const NAME: &str = "a_collector_that_cannot_bind_falls_back_before_starting_claude";
-    if std::env::var_os("LOCUS_TEST_LONG_SOCKET").is_some() {
+    if std::env::var_os("DISPATCH_TEST_LONG_SOCKET").is_some() {
         check_two_turns("screen").await;
         return;
     }
@@ -176,7 +218,7 @@ async fn a_collector_that_cannot_bind_falls_back_before_starting_claude() {
     let long = files.path().join("s".repeat(120));
     std::fs::create_dir(&long).unwrap();
     let result = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", NAME, "--nocapture"]).env("LOCUS_TEST_LONG_SOCKET", "1")
+        .args(["--exact", NAME, "--nocapture"]).env("DISPATCH_TEST_LONG_SOCKET", "1")
         .env("TMPDIR", long).output().unwrap();
     assert!(result.status.success(), "{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
 }

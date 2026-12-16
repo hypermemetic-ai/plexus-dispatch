@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use futures::StreamExt;
-use agent_terminal::{Programs, locus::Locus, terminal::pty::Pty};
+use plexus_dispatch::{Dispatch, Programs, terminal::pty::Pty};
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 
@@ -16,7 +16,7 @@ async fn codex_screen_and_observer_retry_backfill_stream_tools_and_leave_approva
     let physical = temp.path().join("physical.sock");
     let policy = json!({"programs":{"mock":{"agent":"codex","argv":argv}},"folders":[temp.path()], "env":{"STANDIN_REPORT":report_path, "STANDIN_PHYSICAL_SOCKET":physical}});
     std::fs::write(&config, policy.to_string()).unwrap();
-    let service = Locus::new(Box::new(Pty), Programs::load(&config).unwrap());
+    let service = Dispatch::new(Box::new(Pty), Programs::load(&config).unwrap());
     let id = service
         .start(
             "mock".into(),
@@ -169,7 +169,7 @@ async fn codex_stops_an_unresponsive_app_server_within_the_deadline() {
     let policy = json!({"programs":{"mock":{"agent":"codex","argv":["/usr/bin/python3",standin]}},
         "folders":[temp.path()], "env":{"STANDIN_STALL":"1","STANDIN_REPORT":report}});
     std::fs::write(&config, policy.to_string()).unwrap();
-    let service = Locus::new(Box::new(Pty), Programs::load(&config).unwrap());
+    let service = Dispatch::new(Box::new(Pty), Programs::load(&config).unwrap());
     let session = service
         .start(
             "mock".into(),

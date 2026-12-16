@@ -1,4 +1,4 @@
-//! Draw a saved watch (`axon -j … locus watch --id N > watch.jsonl`) the way
+//! Draw a saved watch (`axon -j … dispatch watch --id N > watch.jsonl`) the way
 //! a renderer would, and print the screen as text: after every frame with
 //! `--every`, otherwise once at the end.
 //!

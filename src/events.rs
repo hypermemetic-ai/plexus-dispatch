@@ -9,7 +9,7 @@ use plexus::Json;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::locus::{AgentItem, LocusError};
+use crate::{DispatchError, dispatch::AgentItem};
 
 const BYTE_LIMIT: usize = 512 * 1024;
 
@@ -100,10 +100,10 @@ impl EventLog {
     pub(crate) fn read(
         self: Arc<Self>,
         after: u64,
-    ) -> Result<BoxStream<'static, AgentItem>, LocusError> {
+    ) -> Result<BoxStream<'static, AgentItem>, DispatchError> {
         let changed = self.changed.subscribe();
         if after > self.state.lock().unwrap().last {
-            return Err(LocusError::Failed(
+            return Err(DispatchError::Failed(
                 "offset is past the end of the agent log".into(),
             ));
         }

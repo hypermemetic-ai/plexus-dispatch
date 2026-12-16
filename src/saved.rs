@@ -1,5 +1,5 @@
 //! Opt-in, host-owned resume handles. No terminal input or tool outputs are stored here.
-use crate::{Programs, locus::Session};
+use crate::{Programs, dispatch::Session};
 use std::{collections::BTreeMap, fs, io, path::PathBuf};
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

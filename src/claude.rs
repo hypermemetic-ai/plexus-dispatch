@@ -76,7 +76,7 @@ fn validate(spec: &Spec, plugin: &Path, home: &Path) -> io::Result<()> {
 pub(crate) fn prepare(spec: &mut Spec, log: Arc<EventLog>) -> io::Result<Collector> {
     let id = session_id()?;
     let token = hex(&random::<32>()?);
-    let files = tempfile::Builder::new().prefix("locus-claude-").tempdir()?;
+    let files = tempfile::Builder::new().prefix("dispatch-").tempdir()?;
     fs::set_permissions(files.path(), fs::Permissions::from_mode(0o700))?;
     let plugin = files.path().join("plugin");
     fs::create_dir_all(plugin.join(".claude-plugin"))?;
@@ -97,7 +97,7 @@ pub(crate) fn prepare(spec: &mut Spec, log: Arc<EventLog>) -> io::Result<Collect
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let (stop, mut stopped) = oneshot::channel::<()>();
     let bearer = format!("Bearer {token}");
-    std::thread::Builder::new().name("locus-claude-events".into()).spawn(move || {
+    std::thread::Builder::new().name("dispatch-claude-events".into()).spawn(move || {
         runtime.block_on(async move {
             let Ok(listener) = tokio::net::UnixListener::from_std(listener) else { return };
             let mut clients = tokio::task::JoinSet::new();

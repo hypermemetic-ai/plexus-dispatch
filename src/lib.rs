@@ -1,5 +1,5 @@
-//! Agent terminal: a coding agent started in a virtual terminal on this machine, its
-//! screen watched and typed into by a caller over Plexus.
+//! Dispatch runs coding agents on this computer and streams their terminal
+//! output and structured events over Plexus.
 
 pub mod terminal;
 
@@ -9,6 +9,7 @@ mod events;
 mod images;
 mod programs;
 mod saved;
+pub use dispatch::{Dispatch, DispatchError};
 pub use programs::Programs;
 
 use std::path::Path;
@@ -35,7 +36,7 @@ fn now_ms() -> u64 {
 /// Agents in virtual terminals on this machine: start one, list them, watch
 /// a terminal, type into it, resize it, end it.
 #[plexus::activation]
-pub mod locus {
+pub mod dispatch {
     use super::*;
     use futures::{Stream, StreamExt};
     use plexus::{Bytes, Input, Json};
@@ -112,7 +113,7 @@ pub mod locus {
         Failed(String),
     }
 
-    pub enum LocusError {
+    pub enum DispatchError {
         /// This device has read access only, or the requested start is outside the machine list.
         Refused(String),
         /// No session has this id.
@@ -128,62 +129,62 @@ pub mod locus {
     }
 
     #[derive(Clone)]
-    pub struct Locus {
+    pub struct Dispatch {
         pub(super) registry: Arc<Registry>,
         pub(super) may_write: Arc<dyn Fn() -> bool + Send + Sync>,
     }
 
-    impl Default for Locus {
-        fn default() -> Locus {
-            Locus::new(Box::new(terminal::pty::Pty), Programs::default())
+    impl Default for Dispatch {
+        fn default() -> Dispatch {
+            Dispatch::new(Box::new(terminal::pty::Pty), Programs::default())
         }
     }
 
-    impl Locus {
+    impl Dispatch {
         /// Terminals from `backend`, each kind running its program from
         /// `programs`.
-        pub fn new(backend: Box<dyn Backend>, programs: Programs) -> Locus {
-            Locus {
+        pub fn new(backend: Box<dyn Backend>, programs: Programs) -> Dispatch {
+            Dispatch {
                 registry: Arc::new(Registry { backend, programs, sessions: Mutex::default(), next_id: AtomicU64::new(1) }),
                 may_write: Arc::new(|| true),
             }
         }
 
-        fn require_write(&self) -> Result<(), LocusError> {
-            if (self.may_write)() { Ok(()) } else { Err(LocusError::Refused("device may only watch".into())) }
+        fn require_write(&self) -> Result<(), DispatchError> {
+            if (self.may_write)() { Ok(()) } else { Err(DispatchError::Refused("device may only watch".into())) }
         }
 
-        fn term(&self, id: &str) -> Result<Arc<dyn Terminal>, LocusError> {
-            self.registry.sessions.lock().unwrap().iter().find(|h| h.id == id).map(|h| h.term.clone()).ok_or_else(|| LocusError::NotFound(id.to_owned()))
+        fn term(&self, id: &str) -> Result<Arc<dyn Terminal>, DispatchError> {
+            self.registry.sessions.lock().unwrap().iter().find(|h| h.id == id).map(|h| h.term.clone()).ok_or_else(|| DispatchError::NotFound(id.to_owned()))
         }
 
-        fn screen_term(&self, id: &str) -> Result<Arc<dyn Terminal>, LocusError> {
+        fn screen_term(&self, id: &str) -> Result<Arc<dyn Terminal>, DispatchError> {
             let sessions = self.registry.sessions.lock().unwrap();
-            let held = sessions.iter().find(|h| h.id == id).ok_or_else(|| LocusError::NotFound(id.into()))?;
-            if !held.screen { return Err(LocusError::Failed("session has no screen".into())); }
+            let held = sessions.iter().find(|h| h.id == id).ok_or_else(|| DispatchError::NotFound(id.into()))?;
+            if !held.screen { return Err(DispatchError::Failed("session has no screen".into())); }
             Ok(held.term.clone())
         }
 
-        fn session(&self, id: &str) -> Result<Session, LocusError> {
-            self.registry.sessions.lock().unwrap().iter().find(|h| h.id == id).map(describe).ok_or_else(|| LocusError::NotFound(id.to_owned()))
+        fn session(&self, id: &str) -> Result<Session, DispatchError> {
+            self.registry.sessions.lock().unwrap().iter().find(|h| h.id == id).map(describe).ok_or_else(|| DispatchError::NotFound(id.to_owned()))
         }
 
         /// Start an agent in a new terminal in `cwd`; answers its session.
         /// The terminal is `cols` by `rows`, 120 by 40 unless said.
-        pub async fn start(&self, kind: String, cwd: String, name: Option<String>, cols: Option<u16>, rows: Option<u16>) -> Result<Session, LocusError> {
+        pub async fn start(&self, kind: String, cwd: String, name: Option<String>, cols: Option<u16>, rows: Option<u16>) -> Result<Session, DispatchError> {
             // Both the Claude validator and the Codex socket rendezvous can take
             // seconds. Keep existing event streams and PTYs live during startup.
-            let locus = self.clone();
-            tokio::task::spawn_blocking(move || locus.start_session(kind, cwd, name, cols, rows))
-                .await.map_err(|e| LocusError::Failed(e.to_string()))?
+            let dispatch = self.clone();
+            tokio::task::spawn_blocking(move || dispatch.start_session(kind, cwd, name, cols, rows))
+                .await.map_err(|e| DispatchError::Failed(e.to_string()))?
         }
 
-        fn start_session(&self, kind: String, cwd: String, name: Option<String>, cols: Option<u16>, rows: Option<u16>) -> Result<Session, LocusError> {
+        fn start_session(&self, kind: String, cwd: String, name: Option<String>, cols: Option<u16>, rows: Option<u16>) -> Result<Session, DispatchError> {
             self.require_write()?;
             // Only resume a handle loaded from this host's private catalog.
             if let Some(id) = kind.strip_prefix("resume:") {
                 let saved = &self.registry.programs.saved;
-                let record = saved.lock().unwrap().remove(id).ok_or_else(|| LocusError::NotFound(id.into()))?;
+                let record = saved.lock().unwrap().remove(id).ok_or_else(|| DispatchError::NotFound(id.into()))?;
                 let result = self.open_session(record.kind.clone(),record.cwd.clone(),None,cols,rows,Some(&record));
                 if result.is_err() { saved.lock().unwrap().insert(id.into(),record); }
                 return result;
@@ -191,11 +192,11 @@ pub mod locus {
             self.open_session(kind,cwd,name,cols,rows,None)
         }
 
-        fn open_session(&self, kind:String, cwd:String, name:Option<String>, cols:Option<u16>, rows:Option<u16>, resume:Option<&saved::Saved>) -> Result<Session,LocusError> {
+        fn open_session(&self, kind:String, cwd:String, name:Option<String>, cols:Option<u16>, rows:Option<u16>, resume:Option<&saved::Saved>) -> Result<Session,DispatchError> {
             self.require_write()?;
             let size = size(cols.unwrap_or(DEFAULT_SIZE.cols), rows.unwrap_or(DEFAULT_SIZE.rows))?;
             let program = self.registry.programs.programs.get(&kind)
-                .ok_or_else(|| LocusError::Refused("program is not listed".into()))?;
+                .ok_or_else(|| DispatchError::Refused("program is not listed".into()))?;
             let (argv, agent, screen) = program.launch();
             let (folder, cwd) = self.registry.programs.folder(Path::new(&cwd))?;
             // Keep the directory open through spawn so a renamed directory or replaced
@@ -206,7 +207,7 @@ pub mod locus {
                 matches!(agent, Some(Agent::Codex)) || (matches!(agent, Some(Agent::Claude)) && !screen)
             });
             let id = if let Some(s) = resume { s.id.clone() }
-                else if persistent.is_some() { session_id().map_err(|e| LocusError::Failed(e.to_string()))? }
+                else if persistent.is_some() { session_id().map_err(|e| DispatchError::Failed(e.to_string()))? }
                 else { self.registry.next_id.fetch_add(1, Ordering::Relaxed).to_string() };
             let log = EventLog::new(&id, agent.map_or("", Agent::name));
             if let Some(dir) = persistent {
@@ -217,7 +218,7 @@ pub mod locus {
                 let _ = log.checkpoint.set((dir.clone(),record));
             }
             let (term, screen) = launch(self.registry.backend.as_ref(), spec, agent, screen, log.clone())
-                .map_err(|e| LocusError::Failed(e.to_string()))?;
+                .map_err(|e| DispatchError::Failed(e.to_string()))?;
             let images = Arc::new(images::Images::default());
             let ended = images.clone();
             let term: Arc<dyn Terminal> = Arc::from(term);
@@ -237,14 +238,14 @@ pub mod locus {
         }
 
         /// Replay the session's structured items after the supplied offset, then follow live.
-        pub fn events(&self, id: String, after: Option<u64>) -> Result<impl Stream<Item = AgentItem>, LocusError> {
+        pub fn events(&self, id: String, after: Option<u64>) -> Result<impl Stream<Item = AgentItem>, DispatchError> {
             let log = self.registry.sessions.lock().unwrap().iter().find(|h| h.id == id)
-                .map(|h| h.log.clone()).ok_or(LocusError::NotFound(id))?;
+                .map(|h| h.log.clone()).ok_or(DispatchError::NotFound(id))?;
             log.read(after.unwrap_or(0))
         }
 
         /// A session's screen as it is now; an ended session's last screen.
-        pub fn screen(&self, id: String) -> Result<Snapshot, LocusError> {
+        pub fn screen(&self, id: String) -> Result<Snapshot, DispatchError> {
             Ok(screen(self.screen_term(&id)?.snapshot()))
         }
 
@@ -256,7 +257,7 @@ pub mod locus {
                     let (snapshot, events) = term.watch(after);
                     (snapshot.map(|s| Frame::Screen(screen(s))), events)
                 }
-                Err(LocusError::Failed(reason)) => (Some(Frame::Failed(reason)), futures::stream::empty().boxed()),
+                Err(DispatchError::Failed(reason)) => (Some(Frame::Failed(reason)), futures::stream::empty().boxed()),
                 Err(_) => (Some(Frame::Missing(id)), futures::stream::empty().boxed()),
             };
             futures::stream::iter(first).chain(events.map(|event| match event {
@@ -268,7 +269,7 @@ pub mod locus {
         }
 
         /// Write a single chunk of keys and acknowledge the accepted byte count.
-        pub fn write(&self, id: String, keys: Bytes) -> Result<u64, LocusError> {
+        pub fn write(&self, id: String, keys: Bytes) -> Result<u64, DispatchError> {
             self.require_write()?;
             let count = keys.len() as u64;
             self.term(&id)?.write(keys).map_err(|e| write_error(&id, e))?;
@@ -278,13 +279,13 @@ pub mod locus {
         /// Keep one PNG, JPEG, GIF or WebP image for a session's program to
         /// read and answer its path. The machine picks the name. The file
         /// goes when the session ends.
-        pub fn attach(&self, id: String, image: Bytes) -> Result<String, LocusError> {
+        pub fn attach(&self, id: String, image: Bytes) -> Result<String, DispatchError> {
             self.require_write()?;
-            let kind = images::kind(&image).ok_or_else(|| LocusError::Refused("not a PNG, JPEG, GIF or WebP image".into()))?;
+            let kind = images::kind(&image).ok_or_else(|| DispatchError::Refused("not a PNG, JPEG, GIF or WebP image".into()))?;
             let held = {
                 let sessions = self.registry.sessions.lock().unwrap();
-                let held = sessions.iter().find(|h| h.id == id).ok_or_else(|| LocusError::NotFound(id.clone()))?;
-                if held.term.status() != Status::Running { return Err(LocusError::Ended(id)); }
+                let held = sessions.iter().find(|h| h.id == id).ok_or_else(|| DispatchError::NotFound(id.clone()))?;
+                if held.term.status() != Status::Running { return Err(DispatchError::Ended(id)); }
                 held.images.clone()
             };
             held.keep(&image, kind)
@@ -293,13 +294,13 @@ pub mod locus {
         /// Type into a session: the bytes streamed in, as they come.
         /// Control keys included (Enter is `\r`, Ctrl-C `\x03`, Down
         /// `\x1b[B`). Answers how many bytes went in, once the input ends.
-        pub async fn type_(&self, id: String, keys: Input<Bytes>) -> Result<u64, LocusError> {
+        pub async fn type_(&self, id: String, keys: Input<Bytes>) -> Result<u64, DispatchError> {
             self.require_write()?;
             let term = self.term(&id)?;
             let mut keys = keys;
             let mut sent = 0u64;
             while let Some(chunk) = keys.next().await {
-                let chunk = chunk.map_err(|f| LocusError::Failed(f.message))?;
+                let chunk = chunk.map_err(|f| DispatchError::Failed(f.message))?;
                 self.require_write()?;
                 sent += chunk.len() as u64;
                 term.write(chunk).map_err(|e| write_error(&id, e))?;
@@ -309,10 +310,10 @@ pub mod locus {
 
         /// Resize a session's terminal to `cols` by `rows`.
         /// The program is told, and every watcher gets the new size.
-        pub fn resize(&self, id: String, cols: u16, rows: u16) -> Result<Session, LocusError> {
+        pub fn resize(&self, id: String, cols: u16, rows: u16) -> Result<Session, DispatchError> {
             self.require_write()?;
             let size = size(cols, rows)?;
-            self.screen_term(&id)?.resize(size).map_err(|_| LocusError::Ended(id.clone()))?;
+            self.screen_term(&id)?.resize(size).map_err(|_| DispatchError::Ended(id.clone()))?;
             self.session(&id)
         }
 
@@ -320,7 +321,7 @@ pub mod locus {
         /// Everything in its process group and session is hung up on and
         /// told to end, and killed after three seconds if it has not.
         /// Answers once it has ended; its last screen stays readable.
-        pub async fn stop(&self, id: String) -> Result<Session, LocusError> {
+        pub async fn stop(&self, id: String) -> Result<Session, DispatchError> {
             self.require_write()?;
             let term = self.term(&id)?;
             let _ = term.stop().await;
@@ -329,7 +330,7 @@ pub mod locus {
     }
 }
 
-use crate::locus::{Frame, Locus, LocusError, Session, Snapshot};
+use crate::dispatch::{Frame, Session, Snapshot};
 
 struct Held {
     id: String,
@@ -350,7 +351,7 @@ pub struct LaunchChoices {
     pub agents: std::collections::BTreeMap<String, String>,
 }
 
-impl Locus {
+impl Dispatch {
     /// A private launch picker only needs configured roots and structured
     /// agent identifiers. Never send arguments, environment or saved sessions.
     /// The start call still checks the requested program and opened directory.
@@ -414,17 +415,17 @@ fn launch(backend: &dyn Backend, mut spec: Spec, agent: Option<Agent>, screen: b
     Ok((term, true))
 }
 
-fn write_error(id: &str, error: std::io::Error) -> LocusError {
+fn write_error(id: &str, error: std::io::Error) -> DispatchError {
     if error.kind() == std::io::ErrorKind::BrokenPipe {
-        LocusError::Ended(id.into())
+        DispatchError::Ended(id.into())
     } else {
-        LocusError::Failed(error.to_string())
+        DispatchError::Failed(error.to_string())
     }
 }
 
-fn size(cols: u16, rows: u16) -> Result<Size, LocusError> {
+fn size(cols: u16, rows: u16) -> Result<Size, DispatchError> {
     if !(10..=1000).contains(&cols) || !(2..=500).contains(&rows) {
-        return Err(LocusError::BadSize(format!("{cols}x{rows}")));
+        return Err(DispatchError::BadSize(format!("{cols}x{rows}")));
     }
     Ok(Size { cols, rows })
 }
@@ -473,6 +474,3 @@ fn describe(h: &Held) -> Session {
         pid: h.term.pid(),
     }
 }
-
-/// Public service name. The generated activation keeps its original wire identity.
-pub use locus::Locus as AgentTerminal;
