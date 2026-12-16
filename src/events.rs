@@ -46,6 +46,7 @@ pub(crate) mod claude;
 pub(crate) mod codex;
 #[cfg(unix)]
 mod public;
+pub(crate) use public::text as public_text;
 #[cfg(unix)]
 pub(crate) use public::credential;
 #[cfg(windows)]
@@ -54,6 +55,7 @@ pub(crate) fn credential(_: &str) -> bool { true }
 const BYTE_LIMIT: usize = 512 * 1024;
 
 pub(crate) struct EventLog {
+    pub(crate) native: std::sync::OnceLock<String>,
     pub(crate) checkpoint: std::sync::OnceLock<(std::path::PathBuf, crate::saved::Saved)>,
     session: String,
     agent: String,
@@ -76,6 +78,7 @@ struct State {
 impl EventLog {
     pub(crate) fn new(session: &str, agent: &str) -> Arc<Self> {
         Arc::new(Self {
+            native: Default::default(),
             checkpoint: Default::default(),
             session: session.into(),
             agent: agent.into(),
@@ -113,6 +116,7 @@ impl EventLog {
     }
 
     pub(crate) fn remember(&self, id: &str) {
+        let _ = self.native.set(id.to_owned());
         if let Some((dir, s)) = self.checkpoint.get()
             && s.save(dir, id).is_err()
         {

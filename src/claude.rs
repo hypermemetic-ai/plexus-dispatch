@@ -75,6 +75,7 @@ fn validate(spec: &Spec, plugin: &Path, home: &Path) -> io::Result<()> {
 
 pub(crate) fn prepare(spec: &mut Spec, log: Arc<EventLog>) -> io::Result<Collector> {
     let id = session_id()?;
+    log.remember(&id);
     let token = hex(&random::<32>()?);
     let files = tempfile::Builder::new().prefix("dispatch-").tempdir()?;
     fs::set_permissions(files.path(), fs::Permissions::from_mode(0o700))?;

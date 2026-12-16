@@ -7,6 +7,7 @@ pub mod terminal;
 #[cfg(unix)] mod codex;
 mod events;
 mod messages;
+mod history;
 mod images;
 mod options;
 mod programs;
@@ -30,6 +31,7 @@ struct Registry {
     sessions: Mutex<Vec<Held>>,
     next_id: AtomicU64,
     instance: std::hash::RandomState,
+    history: Mutex<history::Index>,
 }
 
 const DEFAULT_SIZE: Size = Size { cols: 120, rows: 40 };
@@ -144,6 +146,24 @@ pub mod dispatch {
         pub signal: Option<String>,
         /// Its process id, which is also its process group and session.
         pub pid: Option<u32>,
+    }
+
+    /// A read-only conversation discovered on this computer. The opaque
+    /// reference cannot be used to start an agent or address a file.
+    pub struct SavedConversation {
+        pub reference: String,
+        pub agent: String,
+        pub title: String,
+        pub project: Option<String>,
+        pub updated: u64,
+        pub archived: bool,
+    }
+
+    pub struct HistoryPage {
+        pub sessions: Vec<SavedConversation>,
+        pub next: Option<String>,
+        pub unavailable: Vec<String>,
+        pub truncated: bool,
     }
 
     /// One public response. Turn, actor and item identify the source across
@@ -335,6 +355,7 @@ pub mod dispatch {
     #[derive(Clone)]
     pub struct Dispatch {
         pub(super) registry: Arc<Registry>,
+        pub(super) history_enabled: bool,
         pub(super) may_write: Arc<dyn Fn() -> bool + Send + Sync>,
         pub(super) providers: providers::Providers,
     }
@@ -350,14 +371,11 @@ pub mod dispatch {
         /// `programs`.
         pub fn new(backend: Box<dyn Backend>, programs: Programs) -> Dispatch {
             Dispatch {
-                registry: Arc::new(Registry { backend, programs, sessions: Mutex::default(), next_id: AtomicU64::new(1), instance: Default::default() }),
+                registry: Arc::new(Registry { backend, programs, sessions: Mutex::default(), next_id: AtomicU64::new(1), instance: Default::default(), history: Mutex::default() }),
+                history_enabled: false,
                 may_write: Arc::new(|| true),
                 providers: Default::default(),
             }
-        }
-
-        fn require_write(&self) -> Result<(), DispatchError> {
-            if (self.may_write)() { Ok(()) } else { Err(DispatchError::Refused("device may only watch".into())) }
         }
 
         // A grant authorizes this connection for this exact session route.
@@ -498,6 +516,17 @@ pub mod dispatch {
             }).collect();
             sessions.sort_by_key(|s| s.started);
             sessions
+        }
+
+        /// Discover conversations saved outside Dispatch. Only an authorized
+        /// owner can read them. Omit after to refresh the computer index.
+        pub async fn history(&self, agent: Option<String>, after: Option<String>, limit: u32) -> Result<HistoryPage, DispatchError> {
+            self.read_history(move |registry| history::list(registry, agent, after, limit)).await
+        }
+
+        /// Read earlier user and assistant messages. Does not resume or send.
+        pub async fn conversation(&self, reference: String, before: Option<u64>, limit: u32) -> Result<MessagePage, DispatchError> {
+            self.read_history(move |registry| history::read(registry, reference, before, limit)).await
         }
 
         /// Replay the session's structured items after the supplied offset, then follow live.
@@ -695,6 +724,27 @@ impl Dispatch {
                 Some((name.clone(), p.launch().1?.name().to_owned()))
             }).collect(),
         }
+    }
+
+    fn require_write(&self) -> Result<(), DispatchError> {
+        if (self.may_write)() { Ok(()) } else { Err(DispatchError::Refused("device may only watch".into())) }
+    }
+
+    /// Enable only for local owners or behind a signed, owner-only method gate.
+    pub fn with_harness_history(&self, enabled: bool) -> Self {
+        Self { history_enabled: enabled, ..self.clone() }
+    }
+
+    async fn read_history<T: Send + 'static>(&self, read: impl FnOnce(&Registry) -> Result<T, DispatchError> + Send + 'static) -> Result<T, DispatchError> {
+        if !self.history_enabled {
+            return Err(DispatchError::Refused("Private history requires computer ownership".into()));
+        }
+        self.require_write()?;
+        let registry = self.registry.clone();
+        let answer = tokio::task::spawn_blocking(move || read(&registry)).await
+            .map_err(|_| DispatchError::Failed("History unavailable".into()))??;
+        self.require_write()?;
+        Ok(answer)
     }
 
     /// Mount the same sessions with writes checked against a live device policy.

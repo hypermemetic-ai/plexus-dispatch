@@ -35,6 +35,8 @@ Upgrade Locus and the browser together when this contract changes.
 | `catalog` | `kind`, `cwd` | provider and model choices, efforts, modes, commands and image support visible to a writer |
 | `start` | `kind` (listed program), `cwd` (listed folder), `name?`, `cols?` (120), `rows?` (40), `options?` | `session` |
 | `sessions` | | every `session`, running or ended, oldest first |
+| `history` | `agent?` (`codex` or `claude`), `after?`, `limit` | saved conversations outside the live session list, newest first |
+| `conversation` | `reference`, `before?`, `limit` | a chronological page of saved user and assistant messages |
 | `screen` | `id` | `snapshot`: the screen now (an ended session's last one) |
 | `watch` | `id`, `after?` | the screen now or events after an offset, then live output, resizes and exit |
 | `events` | `id`, `after?` | replay structured items after the offset and follow until the session ends |
@@ -313,6 +315,38 @@ schema, `requiredHumanApproval` allows pending requests to be replayed to a
 compatible client. Notification opt-outs apply only to notifications. Dispatch
 omits the approval capability and ignores every inbound request ID. Approval
 delivery to the TUI still depends on the experimental server's routing.
+
+### Existing conversations on a computer
+
+In App2, open the conversation menu and choose **Computer history**.
+The owner can read prior conversations without sending anything to the
+harness. The existing session picker still owns live sessions and explicit
+resume handles. A history reference cannot launch or resume an agent.
+
+On Unix, `history` scans the selected profile's Codex sessions and archives
+and Claude Code project logs. Supply `CODEX_HOME` or `CLAUDE_CONFIG_DIR` in
+the machine's launch environment to choose a profile. An explicit `HOME`
+uses its own default harness directories before the service environment.
+The reader checks ownership, file type, links and permissions. It uses
+only published user and assistant text. The index holds local file
+identities. App2 receives a temporary reference, title, project name,
+harness, last activity and archive status. No session filename is accepted
+as input. The reference expires when the host restarts or the file changes
+identity.
+
+Omit `after` to refresh, then use the returned `next` with the same filter.
+Each list request considers up to 60 candidates for 1–30 results. A scan
+examines up to 50,000 entries per harness. Missing profiles are empty.
+`unavailable` identifies inaccessible sources. `truncated` warns about
+partial coverage. Use the returned `previous` to page through
+`conversation`. Each read inspects a bounded window of the file. The
+offsets refer to that saved file and are independent of live events.
+
+The local stdio owner and Locus machine-key listener can use these reads.
+Other mounts default to disabled. App2 issues a separate signed history
+decision to the owner of both the group and registered computer, subject
+to current terminal read and write access. The Locus gate verifies the
+private channel and permission on each call.
 
 ## Run it
 

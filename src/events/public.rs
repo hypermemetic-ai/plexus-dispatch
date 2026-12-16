@@ -118,7 +118,7 @@ fn carries_credential(s: &str) -> bool {
         })
 }
 
-pub(super) fn text(value: &str) -> String {
+pub(crate) fn text(value: &str) -> String {
     if carries_credential(value) { "[redacted]" } else { value }.to_owned()
 }
 

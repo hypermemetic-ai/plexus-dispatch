@@ -53,7 +53,10 @@ fn run() -> io::Result<()> {
         .map(|p| Programs::load(p.as_ref()))
         .transpose()?
         .unwrap_or_default();
-    plexus::main(Dispatch::new(Box::new(Pty), programs))
+    // The local stdio owner can browse history. A generic TLS allow-list
+    // alone does not confer access to private harness conversations.
+    let local = !args.iter().any(|arg| arg == "--wss");
+    plexus::main(Dispatch::new(Box::new(Pty), programs).with_harness_history(local))
 }
 
 /// A new Ed25519 seed written to `path` (0600) unless a key is there, and
