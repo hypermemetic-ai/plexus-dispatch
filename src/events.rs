@@ -46,6 +46,10 @@ pub(crate) mod claude;
 pub(crate) mod codex;
 #[cfg(unix)]
 mod public;
+#[cfg(unix)]
+pub(crate) use public::credential;
+#[cfg(windows)]
+pub(crate) fn credential(_: &str) -> bool { true }
 
 const BYTE_LIMIT: usize = 512 * 1024;
 

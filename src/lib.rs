@@ -10,8 +10,10 @@ mod messages;
 mod images;
 mod options;
 mod programs;
+mod providers;
 mod saved;
-pub use dispatch::{Dispatch, DispatchError};
+pub use dispatch::{Dispatch, DispatchError, ModelAvailability, ProviderAccess};
+pub use providers::{ProviderRequest, ProviderStatus, ProviderError};
 pub use programs::Programs;
 
 use std::path::Path;
@@ -27,6 +29,7 @@ struct Registry {
     programs: Programs,
     sessions: Mutex<Vec<Held>>,
     next_id: AtomicU64,
+    instance: std::hash::RandomState,
 }
 
 const DEFAULT_SIZE: Size = Size { cols: 120, rows: 40 };
@@ -45,13 +48,45 @@ pub mod dispatch {
 
     /// Omitted values keep the program's defaults. The host validates each
     /// choice at launch, even when resuming a session with saved settings.
+    #[serde(deny_unknown_fields)]
     pub struct LaunchOptions {
+        /// Choose the exact route returned by the current computer and project.
+        pub selection: Option<String>,
         pub model: Option<String>,
         pub effort: Option<String>,
         pub mode: Option<String>,
     }
 
+    pub enum ModelAvailability {
+        Ready,
+        Fixed,
+        #[wire("sign_in_required")]
+        SignInRequired,
+        Incompatible,
+        Unverified,
+    }
+
+    /// The explicitly supported way to authorize this adapter. No access
+    /// method itself grants permission to share or use a connection.
+    pub enum ProviderAccess {
+        #[wire("portable_key")]
+        PortableKey,
+        Delegated,
+        #[wire("sign_in")]
+        SignIn,
+        Local,
+        Unsupported,
+    }
+
     pub struct ModelChoice {
+        pub provider: String,
+        pub profile: Option<String>,
+        pub access: ProviderAccess,
+        pub availability: ModelAvailability,
+        pub reason: Option<String>,
+        pub source: String,
+        /// Opaque and short-lived. Rechecked against the live host on start.
+        pub selection: String,
         pub id: String,
         pub label: String,
         pub efforts: Vec<String>,
@@ -74,6 +109,8 @@ pub mod dispatch {
     /// Public choices for one installed program and one approved folder.
     /// The top-level effort list applies to the program's default model.
     pub struct ChatCatalog {
+        /// This harness permits Dispatch to stage an image with attach.
+        pub attachments: bool,
         pub models: Vec<ModelChoice>,
         pub efforts: Vec<String>,
         pub modes: Vec<String>,
@@ -271,6 +308,10 @@ pub mod dispatch {
     }
 
     pub enum DispatchError {
+        /// The computer could not verify its configured model metadata or profile.
+        Discovery(String),
+        /// The computer did not obtain a provider decision in time.
+        DiscoveryTimeout(String),
         /// This device has read access only, or the requested start is outside the machine list.
         Refused(String),
         /// No session has this id.
@@ -289,6 +330,7 @@ pub mod dispatch {
     pub struct Dispatch {
         pub(super) registry: Arc<Registry>,
         pub(super) may_write: Arc<dyn Fn() -> bool + Send + Sync>,
+        pub(super) providers: providers::Providers,
     }
 
     impl Default for Dispatch {
@@ -302,13 +344,23 @@ pub mod dispatch {
         /// `programs`.
         pub fn new(backend: Box<dyn Backend>, programs: Programs) -> Dispatch {
             Dispatch {
-                registry: Arc::new(Registry { backend, programs, sessions: Mutex::default(), next_id: AtomicU64::new(1) }),
+                registry: Arc::new(Registry { backend, programs, sessions: Mutex::default(), next_id: AtomicU64::new(1), instance: Default::default() }),
                 may_write: Arc::new(|| true),
+                providers: Default::default(),
             }
         }
 
         fn require_write(&self) -> Result<(), DispatchError> {
             if (self.may_write)() { Ok(()) } else { Err(DispatchError::Refused("device may only watch".into())) }
+        }
+
+        // A grant authorizes this connection for this exact session route.
+        // Keep host callbacks outside the shared terminal registry lock.
+        fn require_session_write(&self, id: &str) -> Result<(), DispatchError> {
+            self.require_write()?;
+            let grant = self.registry.sessions.lock().unwrap().iter().find(|h| h.id == id)
+                .map(|h| h.grant.clone()).ok_or_else(||DispatchError::NotFound(id.into()))?;
+            self.providers.check(grant.as_ref())
         }
 
         fn term(&self, id: &str) -> Result<Arc<dyn Terminal>, DispatchError> {
@@ -330,9 +382,10 @@ pub mod dispatch {
         /// project skills. No process is started and no prompt is transmitted.
         pub async fn catalog(&self, kind: String, cwd: String) -> Result<ChatCatalog, DispatchError> {
             self.require_write()?;
-            let registry = self.registry.clone();
-            let catalog = tokio::task::spawn_blocking(move || registry.programs.catalog(&kind, Path::new(&cwd)))
-                .await.map_err(|e| DispatchError::Failed(e.to_string()))??;
+            let dispatch = self.clone();
+            let discovery = tokio::task::spawn_blocking(move || dispatch.public_catalog(&kind, Path::new(&cwd)));
+            let catalog = tokio::time::timeout(std::time::Duration::from_secs(3),discovery).await
+                .map_err(|_|ProviderError::Timeout)?.map_err(|_|ProviderError::Unavailable)??;
             self.require_write()?;
             Ok(catalog)
         }
@@ -344,7 +397,7 @@ pub mod dispatch {
             // seconds. Keep existing event streams and PTYs live during startup.
             let dispatch = self.clone();
             tokio::task::spawn_blocking(move || dispatch.start_session(kind, cwd, name, cols, rows, options))
-                .await.map_err(|e| DispatchError::Failed(e.to_string()))?
+                .await.map_err(|_| DispatchError::Failed("agent launch failed".into()))?
         }
 
         fn start_session(&self, kind: String, cwd: String, name: Option<String>, cols: Option<u16>, rows: Option<u16>, options: Option<LaunchOptions>) -> Result<Session, DispatchError> {
@@ -370,13 +423,13 @@ pub mod dispatch {
                 .ok_or_else(|| DispatchError::Refused("program is not listed".into()))?;
             let (argv, agent, screen) = program.launch();
             let (folder, cwd) = self.registry.programs.folder(Path::new(&cwd))?;
-            let extra = match &options {
-                Some(selection) => self.registry.programs.launch_args(&kind, selection)?,
-                None => Vec::new(),
-            };
+            let mut options = options;
+            let mut env = self.registry.programs.env.clone();
+            let approved = self.approve(&kind, &cwd, &mut options, resume, &mut env)?;
+            self.require_write()?;
             // Keep the directory open through spawn so a renamed directory or replaced
             // symlink cannot move the child elsewhere after the authorization check.
-            let spec = Spec { argv: argv.to_vec(), cwd: programs::fd_path(&folder), env: self.registry.programs.env.clone(), size };
+            let spec = Spec { argv: argv.to_vec(), cwd: programs::fd_path(&folder), env, size };
             let started = resume.map_or_else(now_ms, |s| s.started);
             let persistent = self.registry.programs.directory.as_ref().filter(|_| {
                 matches!(agent, Some(Agent::Codex)) || (matches!(agent, Some(Agent::Claude)) && !screen)
@@ -386,10 +439,11 @@ pub mod dispatch {
                 else { self.registry.next_id.fetch_add(1, Ordering::Relaxed).to_string() };
             let log = EventLog::new(&id, agent.map_or("", Agent::name));
             if let Some(dir) = persistent {
-                let record = resume.cloned().unwrap_or_else(|| saved::Saved {
+                let record = saved::Saved {
                     id:id.clone(), started, kind:kind.clone(), cwd:cwd.clone(),
-                    agent:agent.unwrap().name().into(), native:String::new(), options:options.clone(),
-                });
+                    agent:agent.unwrap().name().into(), native:resume.map(|s|s.native.clone()).unwrap_or_default(), options:options.clone(),
+                    route:approved.route,
+                };
                 let _ = log.checkpoint.set((dir.clone(),record));
             }
             if agent.is_some() {
@@ -399,8 +453,7 @@ pub mod dispatch {
                 );
             }
             self.require_write()?;
-            let (term, screen, observer) = launch(self.registry.backend.as_ref(), spec, agent, screen, log.clone(), extra)
-                .map_err(|e| DispatchError::Failed(e.to_string()))?;
+            let (term, screen, observer) = launch(self, spec, agent, screen, log.clone(), approved.args, approved.grant.as_ref())?;
             let images = Arc::new(images::Images::default());
             let ended = images.clone();
             let term: Arc<dyn Terminal> = Arc::from(term);
@@ -417,7 +470,7 @@ pub mod dispatch {
             let plan = matches!(agent, Some(Agent::Codex))
                 && options.as_ref().and_then(|o| o.mode.as_deref()) == Some("plan");
             let input = Arc::new(tokio::sync::Mutex::new(InputState { plan }));
-            let held = Held { id, name, kind, agent, options, screen, cwd, started, term, log, images, input };
+            let held = Held { id, name, kind, agent, options, screen, cwd, started, term, log, images, input, grant:approved.grant };
             let session = describe(&held);
             self.registry.sessions.lock().unwrap().push(held);
             Ok(session)
@@ -493,7 +546,7 @@ pub mod dispatch {
             // Serialize paste + Enter across paired devices too. Do not hold
             // the session registry while waiting or touching the terminal.
             let mut state = input.lock().await;
-            self.require_write()?;
+            self.require_session_write(&id)?;
             if term.status() != Status::Running { return Err(DispatchError::Ended(id)); }
             if !screen {
                 return term.agent_input(action).map_err(|e| write_error(&id, e));
@@ -509,7 +562,7 @@ pub mod dispatch {
             }
             term.write(format!("\x1b[200~{text}\x1b[201~").into_bytes()).map_err(|e| write_error(&id, e))?;
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            self.require_write()?;
+            self.require_session_write(&id)?;
             term.write(vec![b'\r']).map_err(|e| write_error(&id, e))?;
             state.plan = false;
             Ok(())
@@ -525,6 +578,7 @@ pub mod dispatch {
                 (held.term.clone(),held.input.clone())
             };
             let _guard = input.try_lock().map_err(|_| DispatchError::Failed("agent input in progress".into()))?;
+            self.require_session_write(&id)?;
             term.write(keys).map_err(|e| write_error(&id, e))?;
             Ok(count)
         }
@@ -533,12 +587,15 @@ pub mod dispatch {
         /// read and answer its path. The machine picks the name. The file
         /// goes when the session ends.
         pub fn attach(&self, id: String, image: Bytes) -> Result<String, DispatchError> {
-            self.require_write()?;
+            self.require_session_write(&id)?;
             let kind = images::kind(&image).ok_or_else(|| DispatchError::Refused("not a PNG, JPEG, GIF or WebP image".into()))?;
             let held = {
                 let sessions = self.registry.sessions.lock().unwrap();
                 let held = sessions.iter().find(|h| h.id == id).ok_or_else(|| DispatchError::NotFound(id.clone()))?;
                 if held.term.status() != Status::Running { return Err(DispatchError::Ended(id)); }
+                if self.registry.programs.structured(&held.kind).is_ok_and(|p| p.attachments == Some(false)) {
+                    return Err(DispatchError::Refused("this harness does not accept attachments".into()));
+                }
                 held.images.clone()
             };
             held.keep(&image, kind)
@@ -548,7 +605,7 @@ pub mod dispatch {
         /// Control keys included (Enter is `\r`, Ctrl-C `\x03`, Down
         /// `\x1b[B`). Answers how many bytes went in, once the input ends.
         pub async fn type_(&self, id: String, keys: Input<Bytes>) -> Result<u64, DispatchError> {
-            self.require_write()?;
+            self.require_session_write(&id)?;
             self.term(&id)?;
             let mut keys = keys;
             let mut sent = 0u64;
@@ -562,7 +619,7 @@ pub mod dispatch {
         /// Resize a session's terminal to `cols` by `rows`.
         /// The program is told, and every watcher gets the new size.
         pub fn resize(&self, id: String, cols: u16, rows: u16) -> Result<Session, DispatchError> {
-            self.require_write()?;
+            self.require_session_write(&id)?;
             let size = size(cols, rows)?;
             self.screen_term(&id)?.resize(size).map_err(|_| DispatchError::Ended(id.clone()))?;
             self.session(&id)
@@ -573,7 +630,7 @@ pub mod dispatch {
         /// told to end, and killed after three seconds if it has not.
         /// Answers once it has ended; its last screen stays readable.
         pub async fn stop(&self, id: String) -> Result<Session, DispatchError> {
-            self.require_write()?;
+            self.require_session_write(&id)?;
             let term = self.term(&id)?;
             let _ = term.stop().await;
             self.session(&id)
@@ -588,6 +645,7 @@ struct InputState {
 }
 
 struct Held {
+    grant: Option<providers::Grant>,
     id: String,
     name: Option<String>,
     kind: String,
@@ -624,7 +682,7 @@ impl Dispatch {
 
     /// Mount the same sessions with writes checked against a live device policy.
     pub fn with_write_access(&self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        Self { registry: self.registry.clone(), may_write: Arc::new(check) }
+        Self { may_write: Arc::new(check), ..self.clone() }
     }
 }
 
@@ -638,38 +696,58 @@ fn session_id() -> std::io::Result<String> {
 type Launched = (Box<dyn Terminal>, bool, Option<Box<dyn Send>>);
 
 #[cfg(windows)]
-fn launch(backend: &dyn Backend, spec: Spec, agent: Option<Agent>, _: bool, log: Arc<EventLog>, _: Vec<String>)
-    -> std::io::Result<Launched>
+fn launch(dispatch: &Dispatch, spec: Spec, agent: Option<Agent>, _: bool, log: Arc<EventLog>, _: Vec<String>, _: Option<&providers::Grant>)
+    -> Result<Launched, DispatchError>
 {
-    if agent.is_some() { return Err(std::io::Error::new(std::io::ErrorKind::Unsupported,"Structured agent sessions require Unix")); }
+    if agent.is_some() { return Err(DispatchError::Failed("Structured agent sessions require Unix".into())); }
     log.close();
-    Ok((backend.start(spec)?, true, None))
+    Ok((dispatch.registry.backend.start(spec).map_err(|e|DispatchError::Failed(e.to_string()))?, true, None))
 }
 
 #[cfg(unix)]
-fn launch(backend: &dyn Backend, mut spec: Spec, agent: Option<Agent>, screen: bool, log: Arc<EventLog>, extra: Vec<String>)
-    -> std::io::Result<Launched>
+fn launch(dispatch: &Dispatch, mut spec: Spec, agent: Option<Agent>, screen: bool, log: Arc<EventLog>, extra: Vec<String>, grant: Option<&providers::Grant>)
+    -> Result<Launched,DispatchError>
 {
+    let check = || {
+        if !(dispatch.may_write)() { return Err(DispatchError::Refused("device may only watch".into())); }
+        dispatch.providers.check(grant)
+    };
+    let failed = |e: std::io::Error| DispatchError::Failed(if grant.is_some() {
+        "could not launch the selected provider route".into()
+    } else { e.to_string() });
+    check()?;
     // These flags belong to the interactive client. Keep them out of Claude's
     // plugin validator and Codex's app-server, ahead of any resume subcommand.
     let insert_at = spec.argv.len();
     let guard: Box<dyn Send> = match agent {
         Some(Agent::Claude) if screen => match claude::prepare(&mut spec, log.clone()) {
             Ok(collector) => Box::new(collector),
-            Err(_) => return launch(backend, spec, agent, false, log, extra),
+            Err(e) if grant.is_some() => return Err(failed(e)),
+            Err(_) => return launch(dispatch, spec, agent, false, log, extra, grant),
         },
         Some(Agent::Claude) => {
             spec.argv.extend(extra);
-            return Ok((claude::headless(spec, log)?, false, None));
+            return Ok((claude::headless(spec, log).map_err(failed)?, false, None));
         }
-        Some(Agent::Codex) => Box::new(codex::prepare(&mut spec, log.clone())?),
+        Some(Agent::Codex) => {
+            let server = codex::prepare(&mut spec, log.clone()).map_err(failed)?;
+            // Only the private app-server talks to the provider. Its TUI
+            // connects over the session socket and needs no profile key.
+            if grant.is_some() {
+                spec.env.remove("OPENAI_API_KEY");
+                spec.env.remove("CODEX_API_KEY");
+            }
+            Box::new(server)
+        }
         None => {
             log.close();
-            return Ok((backend.start(spec)?, true, None));
+            return Ok((dispatch.registry.backend.start(spec).map_err(failed)?, true, None));
         }
     };
     spec.argv.splice(insert_at..insert_at, extra);
-    Ok((backend.start(spec)?, true, Some(guard)))
+    // Validation or the Codex rendezvous can outlast a live user grant.
+    check()?;
+    Ok((dispatch.registry.backend.start(spec).map_err(failed)?, true, Some(guard)))
 }
 
 fn write_error(id: &str, error: std::io::Error) -> DispatchError {

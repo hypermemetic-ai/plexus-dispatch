@@ -28,7 +28,7 @@ fn normalized(value: &str) -> String {
     value.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
 }
 
-pub(super) fn credential(name: &str) -> bool {
+pub(crate) fn credential(name: &str) -> bool {
     let key = normalized(name);
     [
         "password",

@@ -10,7 +10,7 @@ use serde::Deserialize;
 use crate::DispatchError;
 
 /// Machine-owned launch policy. Missing configuration admits no starts.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Programs {
     remember_agents: bool,
@@ -21,6 +21,12 @@ pub struct Programs {
     pub(crate) programs: BTreeMap<String, Program>,
     pub(crate) folders: Vec<PathBuf>,
     pub(crate) env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for Programs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Programs").field("count", &self.programs.len()).finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -51,6 +57,11 @@ pub(crate) struct AgentProgram {
     pub argv: Vec<String>,
     pub agent: Agent,
     pub screen: Option<bool>,
+    pub attachments: Option<bool>,
+    pub provider: Option<String>,
+    pub profile: Option<String>,
+    pub access: Option<crate::ProviderAccess>,
+    pub model_catalog: Option<PathBuf>,
     pub models: Option<Vec<Model>>,
     pub efforts: Option<Vec<String>>,
     pub plan: Option<bool>,
@@ -62,6 +73,11 @@ pub(crate) struct AgentProgram {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Model {
     pub id: String,
+    pub provider: Option<String>,
+    pub profile: Option<String>,
+    pub access: Option<crate::ProviderAccess>,
+    /// An optional machine-only model alias passed to this harness.
+    pub argument: Option<String>,
     pub label: Option<String>,
     #[serde(default)]
     pub efforts: Vec<String>,

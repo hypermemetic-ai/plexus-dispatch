@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 
-use crate::DispatchError;
 use crate::dispatch::{ChatCatalog, CommandChoice, LaunchOptions, ModelChoice};
 use crate::programs::{Agent, AgentProgram, Program, Programs};
+use crate::{DispatchError, ModelAvailability, ProviderAccess};
 
 const MAX_MODELS: usize = 64;
 const MAX_SHORTCUTS: usize = 128;
@@ -37,11 +37,21 @@ impl AgentProgram {
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid agent launch choices");
         let models = self.models.as_deref().unwrap_or_default();
         let mut ids = BTreeSet::new();
-        if models.len() > MAX_MODELS
+        if self.provider.as_deref().is_some_and(|s| !token(s))
+            || self.profile.as_deref().is_some_and(|s| !token(s))
+            || self.model_catalog.as_ref().is_some_and(|p| !p.is_absolute())
+            || models.len() > MAX_MODELS
             || !valid_efforts(self.efforts.as_deref().unwrap_or_default())
             || models.iter().any(|m| {
                 !model_id(&m.id)
-                    || !ids.insert(&m.id)
+                    || m.argument.as_deref().is_some_and(|id| !model_id(id))
+                    || m.provider.as_deref().is_some_and(|s| !token(s))
+                    || m.profile.as_deref().is_some_and(|s| !token(s))
+                    || !ids.insert((
+                        &m.id,
+                        m.provider.as_deref().or(self.provider.as_deref()).unwrap_or(self.agent.provider()),
+                        m.profile.as_deref().or(self.profile.as_deref()),
+                    ))
                     || m.label.as_ref().is_some_and(|s| s.trim().is_empty() || !display(s, 128))
                     || !valid_efforts(&m.efforts)
             })
@@ -119,7 +129,7 @@ impl AgentProgram {
         }
     }
 
-    fn choices(&self, programs: &Programs) -> ChatCatalog {
+    pub(crate) fn choices(&self, programs: &Programs) -> Result<ChatCatalog, DispatchError> {
         let end = self.flag("--");
         let (fixed_model, fixed_effort) = match self.agent {
             Agent::Claude => (
@@ -132,20 +142,51 @@ impl AgentProgram {
             ),
         };
         let fixed_model = end || fixed_model || self.flag("--model");
-        let mut models: Vec<ModelChoice> = if fixed_model {
+        let mut models: Vec<ModelChoice> = if self.models.as_ref().is_some_and(Vec::is_empty) {
             Vec::new()
+        } else if fixed_model {
+            let mut fixed = ModelChoice::hint(
+                self.agent,
+                "fixed",
+                "default".into(),
+                "Machine default".into(),
+                self.efforts.clone().unwrap_or_default(),
+            );
+            fixed.availability = ModelAvailability::Fixed;
+            vec![fixed]
         } else if let Some(configured) = &self.models {
             configured
                 .iter()
-                .map(|m| ModelChoice {
-                    id: m.id.clone(),
-                    label: m.label.as_ref().unwrap_or(&m.id).clone(),
-                    efforts: m.efforts.clone(),
+                .map(|m| {
+                    ModelChoice::hint(
+                        self.agent,
+                        "configured",
+                        m.id.clone(),
+                        m.label.as_ref().unwrap_or(&m.id).clone(),
+                        m.efforts.clone(),
+                    )
                 })
                 .collect()
         } else {
-            provider_models(self.agent, programs)
+            provider_models(self, programs)?
         };
+        for (index, choice) in models.iter_mut().enumerate() {
+            let configured = self.models.as_ref().and_then(|ms| ms.get(index)).filter(|_| !fixed_model);
+            let provider = configured.and_then(|m| m.provider.as_ref()).or(self.provider.as_ref());
+            if let Some(provider) = provider {
+                choice.provider.clone_from(provider);
+            }
+            choice.profile = configured.and_then(|m| m.profile.as_ref()).or(self.profile.as_ref()).cloned();
+            choice.access = configured.and_then(|m| m.access).or(self.access).unwrap_or_else(|| {
+                if choice.provider == self.agent.provider() {
+                    ProviderAccess::SignIn
+                } else if choice.provider == "local" {
+                    ProviderAccess::Local
+                } else {
+                    ProviderAccess::Unsupported
+                }
+            });
+        }
         let efforts = if end || fixed_effort {
             for model in &mut models {
                 model.efforts.clear();
@@ -166,26 +207,36 @@ impl AgentProgram {
                 })
                 .unwrap_or_default()
         };
-        ChatCatalog {
+        Ok(ChatCatalog {
+            attachments: self.attachments.unwrap_or(true),
             models,
             efforts,
             modes: if self.plan_available() { vec!["plan".into()] } else { Vec::new() },
             commands: Vec::new(),
-        }
+        })
     }
 }
 
 // Fallback choices from Claude Code 2.1.347 stream-json initialize and Codex
 // 0.178.0 app-server model/list, each in a clean home. These describe the
 // clients, not account entitlements. Explicit machine lists take precedence.
-fn provider_models(agent: Agent, programs: &Programs) -> Vec<ModelChoice> {
+fn provider_models(program: &AgentProgram, programs: &Programs) -> Result<Vec<ModelChoice>, DispatchError> {
+    let agent = program.agent;
+    #[cfg(unix)]
+    if let Some(path) = &program.model_catalog {
+        return discovery::snapshot(agent, path);
+    }
     let levels = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
-    let choice = |id: &str, label: &str, n| ModelChoice {
-        id: id.to_owned(),
-        label: label.to_owned(),
-        efforts: levels[..n].iter().map(|s| (*s).to_owned()).collect(),
+    let choice = |id: &str, label: &str, n| {
+        ModelChoice::hint(
+            agent,
+            "fallback",
+            id.to_owned(),
+            label.to_owned(),
+            levels[..n].iter().map(|s| (*s).to_owned()).collect(),
+        )
     };
-    match agent {
+    Ok(match agent {
         Agent::Claude => vec![
             choice("opus", "Opus", 5),
             choice("fable", "Fable", 5),
@@ -194,8 +245,8 @@ fn provider_models(agent: Agent, programs: &Programs) -> Vec<ModelChoice> {
         ],
         Agent::Codex => {
             #[cfg(unix)]
-            if let Some(models) = discovery::cached_models(programs) {
-                return models;
+            if let Some(models) = discovery::cached_models(programs)? {
+                return Ok(models);
             }
             vec![
                 choice("gpt-6.3-astra", "GPT-6.3-Astra", 7),
@@ -204,7 +255,7 @@ fn provider_models(agent: Agent, programs: &Programs) -> Vec<ModelChoice> {
                 choice("gpt-5.5", "GPT-5.5", 4),
             ]
         }
-    }
+    })
 }
 
 type Commands = BTreeMap<String, CommandChoice>;
@@ -245,19 +296,19 @@ fn builtin_commands(p: &AgentProgram, commands: &mut Commands) {
 }
 
 impl Programs {
-    fn structured(&self, kind: &str) -> Result<&AgentProgram, DispatchError> {
+    pub(crate) fn structured(&self, kind: &str) -> Result<&AgentProgram, DispatchError> {
         match self.programs.get(kind) {
             Some(Program::Agent(p)) => Ok(p),
             _ => Err(DispatchError::Refused("expected a listed structured agent".into())),
         }
     }
 
-    pub(crate) fn catalog(&self, kind: &str, cwd: &Path) -> Result<ChatCatalog, DispatchError> {
+    pub(crate) fn catalog(&self, kind: &str, cwd: &Path) -> Result<(ChatCatalog, String), DispatchError> {
         let p = self.structured(kind)?;
-        let (folder, _) = self.folder(cwd)?;
-        let mut catalog = p.choices(self);
+        let (folder, canonical) = self.folder(cwd)?;
+        let mut catalog = p.choices(self)?;
         if p.flag("--disable-slash-commands") {
-            return Ok(catalog);
+            return Ok((catalog, canonical));
         }
         let mut commands = Commands::new();
         if p.commands.is_none() {
@@ -274,22 +325,31 @@ impl Programs {
             commands.remove("/plan");
         }
         catalog.commands = commands.into_values().collect();
-        Ok(catalog)
+        Ok((catalog, canonical))
     }
+}
 
+impl AgentProgram {
     /// Return separate argv elements, never a shell command. The Codex TUI
     /// changes mode through /plan after startup, not through a CLI switch.
-    pub(crate) fn launch_args(&self, kind: &str, options: &LaunchOptions) -> Result<Vec<String>, DispatchError> {
-        let p = self.structured(kind)?;
-        let catalog = p.choices(self);
+    pub(crate) fn launch_args(
+        &self,
+        options: &LaunchOptions,
+        catalog: &ChatCatalog,
+        index: Option<usize>,
+    ) -> Result<Vec<String>, DispatchError> {
         let mut args = Vec::new();
-        let efforts = if let Some(id) = &options.model {
-            let choice = catalog
-                .models
-                .iter()
-                .find(|m| m.id == *id)
-                .ok_or_else(|| DispatchError::Refused("model is not listed".into()))?;
-            args.extend(["--model".to_owned(), id.clone()]);
+        let efforts = if let Some(index) = index {
+            let choice = &catalog.models[index];
+            if choice.availability != ModelAvailability::Fixed {
+                let argument = self
+                    .models
+                    .as_ref()
+                    .and_then(|ms| ms.get(index))
+                    .and_then(|m| m.argument.as_ref())
+                    .unwrap_or(&choice.id);
+                args.extend(["--model".to_owned(), argument.clone()]);
+            }
             &choice.efforts
         } else {
             &catalog.efforts
@@ -298,12 +358,12 @@ impl Programs {
             if !efforts.contains(effort) {
                 return Err(DispatchError::Refused("effort is not listed for this model".into()));
             }
-            match p.agent {
+            match self.agent {
                 Agent::Claude => args.extend(["--effort".to_owned(), effort.clone()]),
                 Agent::Codex => {
                     args.extend(["-c".to_owned(), format!("model_reasoning_effort=\"{effort}\"")]);
                     // The Codex plan mode has an independent default.
-                    if p.codex_setting("plan_mode_reasoning_effort").is_none() {
+                    if self.codex_setting("plan_mode_reasoning_effort").is_none() {
                         args.extend(["-c".to_owned(), format!("plan_mode_reasoning_effort=\"{effort}\"")]);
                     }
                 }
@@ -313,7 +373,7 @@ impl Programs {
             if !catalog.modes.contains(mode) {
                 return Err(DispatchError::Refused("mode is not listed".into()));
             }
-            if matches!(p.agent, Agent::Claude) {
+            if matches!(self.agent, Agent::Claude) {
                 args.extend(["--permission-mode".into(), mode.clone()]);
             }
         }
@@ -368,7 +428,117 @@ mod discovery {
         (meta.is_file() && meta.nlink() == 1).then_some(file)
     }
 
-    pub(super) fn cached_models(programs: &Programs) -> Option<Vec<ModelChoice>> {
+    fn invalid() -> DispatchError {
+        DispatchError::Discovery("model metadata is unavailable or invalid".into())
+    }
+
+    fn read_models(file: File, max_age: u64) -> Result<Vec<u8>, DispatchError> {
+        const MAX_CACHE: u64 = 4 * 1024 * 1024;
+        let meta = file.metadata().map_err(|_| invalid())?;
+        let age = meta.modified().map_err(|_| invalid())?.elapsed().map_err(|_| invalid())?;
+        if age.as_secs() > max_age {
+            return Err(DispatchError::Discovery("model metadata expired; refresh it on this computer".into()));
+        }
+        if meta.len() > MAX_CACHE {
+            return Err(invalid());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_CACHE + 1).read_to_end(&mut bytes).map_err(|_| invalid())?;
+        if bytes.len() as u64 > MAX_CACHE {
+            return Err(invalid());
+        }
+        Ok(bytes)
+    }
+
+    // A host-approved refresh writes only the model/list result (Codex) or
+    // the public models field of initialize (Claude). Never run a CLI here.
+    pub(super) fn snapshot(agent: Agent, path: &Path) -> Result<Vec<ModelChoice>, DispatchError> {
+        #[derive(Deserialize)]
+        struct Codex {
+            data: Vec<CodexModel>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct CodexModel {
+            id: String,
+            display_name: String,
+            #[serde(default)]
+            hidden: bool,
+            supported_reasoning_efforts: Vec<Level>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Level {
+            reasoning_effort: String,
+        }
+        #[derive(Deserialize)]
+        struct Claude {
+            models: Vec<ClaudeModel>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ClaudeModel {
+            value: String,
+            display_name: String,
+            #[serde(default)]
+            supported_effort_levels: Vec<String>,
+        }
+        let folder = directory(path.parent().ok_or_else(invalid)?).ok_or_else(invalid)?;
+        let name = path.file_name().and_then(|f| f.to_str()).ok_or_else(invalid)?;
+        let bytes = read_models(regular(&folder, name).ok_or_else(invalid)?, 900)?;
+        let models: Vec<_> = match agent {
+            Agent::Codex => {
+                let list: Codex = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+                list.data
+                    .into_iter()
+                    .filter(|m| !m.hidden)
+                    .map(|m| {
+                        ModelChoice::hint(
+                            agent,
+                            "codex-model-list",
+                            m.id,
+                            m.display_name,
+                            m.supported_reasoning_efforts
+                                .into_iter()
+                                .map(|level| level.reasoning_effort)
+                                .collect(),
+                        )
+                    })
+                    .collect()
+            }
+            Agent::Claude => {
+                let list: Claude = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+                list.models
+                    .into_iter()
+                    .filter(|m| m.value != "default")
+                    .map(|m| {
+                        ModelChoice::hint(
+                            agent,
+                            "claude-initialize",
+                            m.value,
+                            m.display_name,
+                            m.supported_effort_levels,
+                        )
+                    })
+                    .collect()
+            }
+        };
+        let mut ids = BTreeSet::new();
+        if models.len() > MAX_MODELS
+            || models.iter().any(|m| {
+                !model_id(&m.id)
+                    || !ids.insert(&m.id)
+                    || !display(&m.label, 128)
+                    || m.label.trim().is_empty()
+                    || !valid_efforts(&m.efforts)
+            })
+        {
+            return Err(invalid());
+        }
+        Ok(models)
+    }
+
+    pub(super) fn cached_models(programs: &Programs) -> Result<Option<Vec<ModelChoice>>, DispatchError> {
         #[derive(Deserialize)]
         struct Cache {
             models: Vec<CachedModel>,
@@ -385,16 +555,14 @@ mod discovery {
             effort: String,
         }
 
-        const MAX_CACHE: u64 = 4 * 1024 * 1024;
-        let file = regular(&config_folder(programs, Agent::Codex)?, "models_cache.json")?;
-        if file.metadata().ok()?.len() > MAX_CACHE {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_CACHE).read_to_end(&mut bytes).ok()?;
-        let cache: Cache = serde_json::from_slice(&bytes).ok()?;
+        let Some(file) = config_folder(programs, Agent::Codex).and_then(|dir| regular(&dir, "models_cache.json"))
+        else {
+            return Ok(None);
+        };
+        let bytes = read_models(file, 86400)?;
+        let cache: Cache = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         let mut ids = BTreeSet::new();
-        Some(
+        Ok(Some(
             cache
                 .models
                 .into_iter()
@@ -408,11 +576,11 @@ mod discovery {
                     {
                         return None;
                     }
-                    Some(ModelChoice { id: m.slug, label: m.display_name, efforts })
+                    Some(ModelChoice::hint(Agent::Codex, "codex-cache", m.slug, m.display_name, efforts))
                 })
                 .take(MAX_MODELS)
                 .collect(),
-        )
+        ))
     }
 
     // Only scalar, top-level public fields from a closed Markdown header.

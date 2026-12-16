@@ -32,12 +32,13 @@ Upgrade Locus and the browser together when this contract changes.
 
 | method | parameters | answers |
 |---|---|---|
-| `catalog` | `kind`, `cwd` | models, efforts, modes and commands visible to a writer |
+| `catalog` | `kind`, `cwd` | provider and model choices, efforts, modes, commands and image support visible to a writer |
 | `start` | `kind` (listed program), `cwd` (listed folder), `name?`, `cols?` (120), `rows?` (40), `options?` | `session` |
 | `sessions` | | every `session`, running or ended, oldest first |
 | `screen` | `id` | `snapshot`: the screen now (an ended session's last one) |
 | `watch` | `id`, `after?` | the screen now or events after an offset, then live output, resizes and exit |
 | `events` | `id`, `after?` | replay structured items after the offset and follow until the session ends |
+| `messages` | `id`, `started`, `before?`, `limit` | a chronological page of typed events, an optional earlier offset, live cursor and truncation flag |
 | `send` | `id`, `action` (`Prompt` or `Interrupt`) | acceptance of one structured action |
 | `write` | `id`, `keys` (bytes) | number of terminal bytes accepted |
 | `attach` | `id`, `image` (PNG, JPEG, GIF or WebP bytes) | path to the image for the lifetime of the session |
@@ -113,7 +114,11 @@ The launch list can customize the picker per program. For example, a
 {
   "agent": "codex",
   "argv": ["/opt/bin/codex"],
-  "models": [{"id": "gpt-5.5", "label": "GPT-5.5", "efforts": ["low", "high"]}],
+  "models": [
+    {"id": "team/writer", "label": "Writer", "efforts": ["low", "high"],
+     "provider": "team", "profile": "studio-1", "access": "portable_key"},
+    {"id": "local-small", "provider": "local", "access": "local"}
+  ],
   "efforts": ["low"],
   "commands": [{"name": "/plan"}, {"name": "/status"}],
   "skills": [{"name": "$audit", "description": "Check the project"}]
@@ -123,21 +128,102 @@ The launch list can customize the picker per program. For example, a
 Each explicit list replaces the corresponding defaults. An empty list
 disables those suggestions. The top-level `efforts` applies to the default
 model. If absent, it is the intersection of the listed models’ levels.
-Explicitly selected models have their own lists. Without `models` the
-picker uses the Codex model cache where available and otherwise built-in
-provider choices. The provider account determines actual model access.
-Fixed program arguments take precedence. Set `"plan": false` to hide
-the plan mode choice. The catalog itself starts no processes.
+Explicitly selected models have their own lists. A machine can map a
+public model ID to a harness-specific alias with `argument` on a model.
+Configure each program's provider endpoint and protocol on the computer.
+The host must confirm that the selected provider actually serves that model
+through the configured harness. Set `"plan": false` to hide the plan mode
+choice or `"attachments": false` to disable staging images for that program.
 
 By default, the catalog reads public shortcut metadata from the configured
 user and project skill directories and Claude command files. It skips links
 and non-invocable skills. Codex uses `$name` and Claude uses `/name`.
 The picker helps compose a prompt. The CLI interprets the resulting text.
 
-`start` checks the model, effort and mode again, then adds approved arguments
-without a shell. An omitted option leaves the program default in place.
-Claude uses its plan permission mode. Codex uses `/plan` on its first prompt.
-A saved session resumes with its original launch choices.
+### Choosing a provider
+
+`catalog` starts no process and sends no prompt. Each model includes its
+public `provider`, opaque `profile` when configured, `id`, `label`, `efforts`,
+`source`, supported `access`, `availability`, optional `reason` and a
+short-lived `selection`. Two providers can both list `team/writer`.
+
+| Availability | Picker behavior |
+| --- | --- |
+| `ready` | Send the chosen `id` as `options.model` together with its `options.selection`. |
+| `fixed` | Keep the machine's pinned argument private. Selecting this row preserves it. |
+| `sign_in_required` | Ask for a separately authorized connection on this computer. |
+| `incompatible` | Explain why this combination is unavailable. |
+| `unverified` | Wait for confirmation from the computer. |
+
+Each selection expires after five minutes. A launch checks the computer,
+listed program, canonical project, current model, access revision, effort,
+mode and writer permission again. A different profile, registration or
+grant requires a fresh catalog. The browser cannot supply a credential,
+endpoint, argument or environment override. A refused launch creates no
+session. A provider rejecting a sent turn produces a terminal failure.
+Dispatch never retries a prompt on another route.
+
+Omitting both `model` and `selection` keeps the ordinary harness default.
+Programs with a required profile or portable or delegated access require
+a selection. Claude uses its plan permission mode. Codex uses `/plan` on
+its first prompt. A saved selection resumes only when the same route and
+grant still match. The computer then issues a fresh selection.
+
+### Discovery and host checks
+
+The machine may set `provider`, `profile` and `access` on a program and
+override them on an explicit model. An explicit `models` list takes
+precedence, including `[]`. Otherwise `model_catalog` can name an absolute
+machine-managed file holding one of these public refresh results.
+
+| Harness | Public file shape | Source |
+| --- | --- | --- |
+| Codex | `{"data":[{"id":"team/writer","displayName":"Writer","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]}` | [App-server model/list](https://developers.openai.com/codex/app-server/#list-models-modellist), hidden entries excluded |
+| Claude Code | `{"models":[{"value":"sonnet","displayName":"Sonnet","supportedEffortLevels":["medium","high"]}]}` | Public models from stream-JSON initialize or [supportedModels](https://code.claude.com/docs/en/agent-sdk/typescript) |
+
+Have the trusted host refresh the public file outside Dispatch. Keep it
+under 4 MiB and refresh it within 15 minutes. Limit the list to 64 visible
+models. Invalid, missing or expired configured metadata returns
+`discovery`. Absence of a configured source permits the Codex cache in
+the configured home for up to 24 hours, then an expired cache needs refresh.
+When no source is present, client-version hints are available. Hints alone
+cannot establish access. A valid empty list succeeds. Denial returns
+`refused` and a timed-out check returns `discovery-timeout`. Catalog
+lookup has a three-second deadline.
+
+Bind `with_provider_access` on each authenticated Dispatch mount. Its
+read-only callback receives the exact program, harness, canonical project,
+provider, profile, public model ID and access method. Check the active
+caller, group, registration, use grant, expiration and model support.
+Keep callbacks local and bounded. Return `ProviderStatus` with
+`availability` and an opaque `revision` scoped to the authorized group and
+grant. Change it when any decision or account changes. Another mount can
+submit input only after confirming the same live authorization.
+
+For an approved portable key or delegated grant, bind `with_provider_env`
+to a trusted credential manager. It must check the same authority before
+returning exactly one supported binding for launch. Dispatch strips
+credential-like environment entries on profiled launches. The private
+Codex app-server gets the binding and the terminal client gets no key.
+The Claude plugin validator runs under a fresh home. The host alone
+controls provisioning, provider revocation and cleanup of existing
+processes. Catalog and launch never initiate a credential transfer.
+
+| Harness or adapter | Access method | Supported evidence and verification boundary |
+| --- | --- | --- |
+| Codex 0.178.0 with OpenAI | `sign_in` | Verify the native account with [account/read](https://developers.openai.com/codex/app-server/) using `refreshToken: false` and confirm model access. Sign in separately on another computer. |
+| Claude Code 2.1.347 with Anthropic | `sign_in` | Verify [claude auth status](https://code.claude.com/docs/en/cli-reference) locally and confirm model access. A Claude login stays with Claude. |
+| Configured Codex gateway | `portable_key` or `delegated` | Verify the configured [provider env_key](https://developers.openai.com/codex/config-advanced/) such as `OPENAI_API_KEY`. The allowlist also accepts `CODEX_API_KEY` for an explicitly verified adapter. [Documented noninteractive support](https://developers.openai.com/codex/noninteractive/) alone cannot establish interactive support. |
+| Configured Claude gateway | `portable_key` or `delegated` | [Claude environment settings](https://code.claude.com/docs/en/env-vars) support `ANTHROPIC_API_KEY` and bearer binding `ANTHROPIC_AUTH_TOKEN`. Verify any first-use approval on the interactive client. |
+| Explicit local model | `local` | The owner confirms a compatible credential-free model in the machine list. Check its harness and model locally. |
+| Unknown adapter | `unsupported` | Keep the route unavailable until independently verified. |
+
+Only authorize a binding when the issuer and account policy permit that
+specific use. Never copy an interactive login or device credential.
+The isolated tests in `tests/providers.rs` use synthetic markers and
+separate stand-in processes. A simulated provider checks which harness,
+model, effort and prompt actually arrived. These checks do not certify
+a real account, a right to export a key or a live cross-provider pairing.
 
 ### Structured input
 
@@ -159,6 +245,15 @@ advances independently. A reader behind the 512 KiB per-session budget gets
 a `gap` at the last lost offset, followed by the retained suffix. Oversized
 items and collector failures also produce gaps. Ended sessions replay to EOF.
 Plain terminals have an empty structured event stream.
+
+For recent history, call `messages` with the session's exact `started`
+timestamp. Each page contains 1–30 typed items when available. Use
+`previous` as the next exclusive `before` offset. The oldest retained
+page sets `truncated` if events were evicted from the 2 MiB history.
+Start `events` with the first page's `cursor` to follow live updates.
+The page and stream use identical response types and source IDs. Both
+stay subject to the enclosing terminal-read policy. Provider grants
+separately control launching and mutating a profiled session.
 
 | Family | Response tags |
 | --- | --- |
@@ -188,8 +283,9 @@ contains an opaque reference whose contents the mod cannot read. The mod takes
 selected fields from hooks that also receive model inputs. A missed heartbeat
 appears as a gap while the screen remains available.
 
-If validation fails or Dispatch cannot prepare the mod, it starts Claude using newline-delimited
-`stream-json` on stdin and stdout. A machine whose Claude installation blocks
+If validation fails or Dispatch cannot prepare the mod, an ordinary launch
+can use newline-delimited `stream-json` on stdin and stdout. A profiled
+interactive launch fails closed. A machine whose Claude installation blocks
 mods can list a program with `"screen": false` to select this mode at launch.
 Once an interactive session is running, missing check-ins leave the person in
 that session. To switch, start the configured screenless program. It accepts

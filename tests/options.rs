@@ -51,7 +51,12 @@ impl Machine {
 }
 
 fn options(id: Option<&str>, effort: Option<&str>, mode: Option<&str>) -> LaunchOptions {
-    LaunchOptions { model: id.map(Into::into), effort: effort.map(Into::into), mode: mode.map(Into::into) }
+    LaunchOptions {
+        selection: None,
+        model: id.map(Into::into),
+        effort: effort.map(Into::into),
+        mode: mode.map(Into::into),
+    }
 }
 
 fn names(catalog: &ChatCatalog) -> Vec<&str> {
@@ -212,7 +217,14 @@ async fn explicit_choices_and_fixed_settings_are_enforced_again_at_start() {
     assert_eq!(names(&custom), ["$team", "/review"]);
     for kind in ["fixed", "claude", "disabled"] {
         let c = service.catalog(kind.into(), machine.cwd()).await.unwrap();
-        assert!(c.models.is_empty() && c.efforts.is_empty() && c.modes.is_empty());
+        if kind == "disabled" {
+            assert!(c.models.is_empty());
+        } else {
+            assert_eq!(c.models.len(), 1);
+            assert_eq!(c.models[0].availability, plexus_dispatch::ModelAvailability::Fixed);
+            assert!(!serde_json::to_string(&c).unwrap().contains("pinned"));
+        }
+        assert!(c.efforts.is_empty() && c.modes.is_empty());
         assert!(!names(&c).contains(&"/plan"));
     }
     for (kind, selection) in [
@@ -266,7 +278,7 @@ else:
 "#,
     );
     let argv = json!(["/usr/bin/python3", machine.files.path().join("driver.py"), "one fixed argument"]);
-    let policy = json!({"agent":"claude","argv":argv,"models":[{"id":"local","efforts":["high"]}]});
+    let policy = json!({"agent":"claude","argv":argv,"models":[{"id":"local","provider":"local","access":"local","efforts":["high"]}]});
     let mut pipe = policy.clone();
     pipe["screen"] = json!(false);
     let mut code = policy.clone();
@@ -276,7 +288,9 @@ else:
     let dispatch = machine.dispatch(json!({"code":code, "pinned":pinned, "chat":policy, "pipe":pipe}));
     let report = Path::new(&machine.cwd()).join("report");
     for kind in ["chat", "pipe", "code", "pinned"] {
-        let request = options(Some("local"), Some("high"), Some("plan"));
+        let mut request = options(Some("local"), Some("high"), Some("plan"));
+        request.selection =
+            Some(dispatch.catalog(kind.into(), machine.cwd()).await.unwrap().models[0].selection.clone());
         let session = dispatch.start(kind.into(), machine.cwd(), None, None, None, Some(request)).await.unwrap();
         assert_eq!(session.screen, kind != "pipe");
         assert_eq!(session.options.unwrap().model.as_deref(), Some("local"));

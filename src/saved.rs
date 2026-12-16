@@ -10,6 +10,7 @@ pub(crate) struct Saved {
     pub cwd: String,
     pub agent: String,
     pub options: Option<crate::dispatch::LaunchOptions>,
+    pub route: Option<String>,
     pub native: String,
 }
 

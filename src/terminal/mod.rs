@@ -36,7 +36,7 @@ pub struct Size {
 }
 
 /// What to start, where, and in how large a terminal.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Spec {
     /// The program and its arguments, as argv: no shell reads them.
     pub argv: Vec<String>,
@@ -44,6 +44,12 @@ pub struct Spec {
     /// Explicit environment from the machine's configuration.
     pub env: std::collections::BTreeMap<String, String>,
     pub size: Size,
+}
+
+impl std::fmt::Debug for Spec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Spec").field("size", &self.size).finish_non_exhaustive()
+    }
 }
 
 /// How a program ended.

@@ -78,6 +78,14 @@ async def serve(reader, writer):
                         {"type": "reasoning", "id": "r", "summary": ["earlier thought"]},
                         {"type": "hookPrompt", "id": "h", "fragments": ["SYSTEM INSTRUCTIONS"]},
                     ]}, turn])
+                elif key.startswith('route ') and os.environ.get('STANDIN_GATEWAY'):
+                    from provider_standin import turn as provide
+                    model, effort, prompt = json.loads(key[6:])
+                    answer = provide("codex", model, effort, prompt)
+                    user["content"][0]["text"] = prompt
+                    turn["items"].append({"type": "agentMessage", "id": "receipt", "text": answer["result"]})
+                    turn["status"] = "completed"
+                    history.append(turn)
                 elif key.startswith('{'):
                     reply = json.loads(key)
                     report["screen_replies"].append(reply)
@@ -142,6 +150,8 @@ async def serve(reader, writer):
             send(writer, {"id": msg["id"], "result": result})
             if method == "thread/turns/list" and result["nextCursor"] is None:
                 joined += 1
+                if os.environ.get("STANDIN_GATEWAY"):
+                    continue
                 if os.environ.get("BENCH_TIMES"):
                     await stream_benchmark(writer)
                     return
@@ -185,6 +195,9 @@ async def main(path):
 if sys.argv[1:3] == ['app-server', '--listen']:
     assert len(sys.argv) == 4 and sys.argv[3].startswith('unix:///')
     asyncio.run(main(sys.argv[3][7:]))
+elif '--remote' in sys.argv and os.environ.get('STANDIN_GATEWAY'):
+    from provider_standin import codex_client
+    codex_client(sys.argv[1:])
 elif sys.argv[1:2] == ['--remote']:
     import select
     assert len(sys.argv) == 3 and sys.argv[2].startswith('unix:///')
