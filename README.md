@@ -144,8 +144,9 @@ The picker helps compose a prompt. The CLI interprets the resulting text.
 
 `catalog` starts no process and sends no prompt. Each model includes its
 public `provider`, opaque `profile` when configured, `id`, `label`, `efforts`,
-`source`, supported `access`, `availability`, optional `reason` and a
-short-lived `selection`. Two providers can both list `team/writer`.
+`source`, supported `access`, `availability`, optional `reason`, stable
+`binding` and short-lived `selection`. Two providers can both list
+`team/writer`.
 
 | Availability | Picker behavior |
 | --- | --- |
@@ -155,7 +156,17 @@ short-lived `selection`. Two providers can both list `team/writer`.
 | `incompatible` | Explain why this combination is unavailable. |
 | `unverified` | Wait for confirmation from the computer. |
 
-Each selection expires after five minutes. A launch checks the computer,
+Each selection expires after five minutes. On a refresh, match the
+`binding` on the same computer and use the new `selection` for a launch.
+Ask for a new choice if the binding has changed. This SHA-256 identifier
+covers the public model and program settings, project and host authorization
+revision. It excludes credentials and private arguments. The host must
+issue a new, independent revision on a configuration or account change.
+Only the same authorized writer scope can see the original `Session.choice`
+for an explicitly selected route on reconnect. Its launch-time selection
+can have expired.
+
+A launch checks the computer,
 listed program, canonical project, current model, access revision, effort,
 mode and writer permission again. A different profile, registration or
 grant requires a fresh catalog. The browser cannot supply a credential,
@@ -163,9 +174,10 @@ endpoint, argument or environment override. A refused launch creates no
 session. A provider rejecting a sent turn produces a terminal failure.
 Dispatch never retries a prompt on another route.
 
-Omitting both `model` and `selection` keeps the ordinary harness default.
-Programs with a required profile or portable or delegated access require
-a selection. Claude uses its plan permission mode. Codex uses `/plan` on
+When `ChatCatalog.requires_model` is false, omitting both `model` and
+`selection` keeps the ordinary harness default. Programs with a required
+profile or portable or delegated access require a selection.
+Claude uses its plan permission mode. Codex uses `/plan` on
 its first prompt. A saved selection resumes only when the same route and
 grant still match. The computer then issues a fresh selection.
 

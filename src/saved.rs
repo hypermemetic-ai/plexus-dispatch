@@ -11,6 +11,7 @@ pub(crate) struct Saved {
     pub agent: String,
     pub options: Option<crate::dispatch::LaunchOptions>,
     pub route: Option<String>,
+    pub choice: Option<crate::dispatch::ModelChoice>,
     pub native: String,
 }
 
@@ -35,6 +36,7 @@ impl Saved {
             cwd: self.cwd.clone(),
             agent: Some(self.agent.clone()),
             options: self.options.clone(),
+            choice: self.choice.clone(),
             screen: self.agent == "codex",
             cols: 120,
             rows: 40,

@@ -85,6 +85,8 @@ pub mod dispatch {
         pub availability: ModelAvailability,
         pub reason: Option<String>,
         pub source: String,
+        /// Stable public route identity. Compare it when refreshing a selection.
+        pub binding: String,
         /// Opaque and short-lived. Rechecked against the live host on start.
         pub selection: String,
         pub id: String,
@@ -109,6 +111,8 @@ pub mod dispatch {
     /// Public choices for one installed program and one approved folder.
     /// The top-level effort list applies to the program's default model.
     pub struct ChatCatalog {
+        /// A launch of this program must explicitly select a route.
+        pub requires_model: bool,
         /// This harness permits Dispatch to stage an image with attach.
         pub attachments: bool,
         pub models: Vec<ModelChoice>,
@@ -124,6 +128,8 @@ pub mod dispatch {
         pub kind: String,
         pub agent: Option<String>,
         pub options: Option<LaunchOptions>,
+        /// The public route accepted at launch, when visible to this writer.
+        pub choice: Option<ModelChoice>,
         pub screen: bool,
         /// The directory it was started in.
         pub cwd: String,
@@ -442,7 +448,7 @@ pub mod dispatch {
                 let record = saved::Saved {
                     id:id.clone(), started, kind:kind.clone(), cwd:cwd.clone(),
                     agent:agent.unwrap().name().into(), native:resume.map(|s|s.native.clone()).unwrap_or_default(), options:options.clone(),
-                    route:approved.route,
+                    route:approved.route, choice:approved.choice.clone(),
                 };
                 let _ = log.checkpoint.set((dir.clone(),record));
             }
@@ -470,7 +476,7 @@ pub mod dispatch {
             let plan = matches!(agent, Some(Agent::Codex))
                 && options.as_ref().and_then(|o| o.mode.as_deref()) == Some("plan");
             let input = Arc::new(tokio::sync::Mutex::new(InputState { plan }));
-            let held = Held { id, name, kind, agent, options, screen, cwd, started, term, log, images, input, grant:approved.grant };
+            let held = Held { id, name, kind, agent, options, screen, cwd, started, term, log, images, input, grant:approved.grant, choice:approved.choice };
             let session = describe(&held);
             self.registry.sessions.lock().unwrap().push(held);
             Ok(session)
@@ -478,8 +484,18 @@ pub mod dispatch {
 
         /// Every session, running or ended, oldest first.
         pub fn sessions(&self) -> Vec<Session> {
-            let mut sessions: Vec<_> = self.registry.sessions.lock().unwrap().iter().map(describe).collect();
-            sessions.extend(self.registry.programs.saved.lock().unwrap().values().map(saved::Saved::session));
+            let mut rows: Vec<_> = self.registry.sessions.lock().unwrap().iter()
+                .map(|held| (held.kind.clone(), describe(held))).collect();
+            rows.extend(self.registry.programs.saved.lock().unwrap().values()
+                .map(|saved| (saved.kind.clone(), saved.session())));
+            // Identity checks can call the host. Release both registry locks first.
+            let mut sessions: Vec<_> = rows.into_iter().map(|(kind, mut session)| {
+                if let Some(choice) = &session.choice
+                    && !self.can_read_choice(&kind, &session.cwd, choice) {
+                    session.choice = None;
+                }
+                session
+            }).collect();
             sessions.sort_by_key(|s| s.started);
             sessions
         }
@@ -645,6 +661,7 @@ struct InputState {
 }
 
 struct Held {
+    choice: Option<dispatch::ModelChoice>,
     grant: Option<providers::Grant>,
     id: String,
     name: Option<String>,
@@ -799,6 +816,7 @@ fn describe(h: &Held) -> Session {
         kind: h.kind.clone(),
         agent: h.agent.map(|a| a.name().to_owned()),
         options: h.options.clone(),
+        choice: h.choice.clone(),
         screen: h.screen,
         cwd: h.cwd.clone(),
         started: h.started,

@@ -153,12 +153,22 @@ async fn paired_client_reaches_the_same_model_through_two_harnesses() {
         assert_eq!(calls.load(Ordering::SeqCst), turn);
         let choice = &catalog.models[0];
         assert_eq!(choice.availability, A::Ready);
+        assert!(!catalog.requires_model);
+        assert_eq!(choice.binding.len(), 64);
+        assert!(choice.binding.bytes().all(|b| b.is_ascii_hexdigit()));
         assert!(!serde_json::to_string(&catalog).unwrap().contains("marker"));
         let session = client
             .start(kind.into(), machine.cwd(), None, None, None, Some(select(choice, "high")))
             .await
             .unwrap();
         assert_eq!(session.agent.as_deref(), Some(harness));
+        let accepted = session.choice.as_ref().unwrap();
+        assert_eq!(accepted.binding, choice.binding);
+        assert_eq!(accepted.provider, "team");
+        assert_eq!(accepted.profile.as_deref(), Some("studio-1"));
+        assert_eq!(accepted.selection, choice.selection);
+        let listed = client.sessions().await.unwrap().into_iter().find(|s| s.id == session.id).unwrap();
+        assert_eq!(listed.choice.unwrap().binding, choice.binding);
         assert_eq!(calls.load(Ordering::SeqCst), turn + 1);
         assert!(client.messages(session.id.clone(), session.started + 1, None, 10).await.is_err());
         let page = client.messages(session.id.clone(), session.started, None, 30).await.unwrap();
@@ -211,7 +221,9 @@ async fn client_sees_typed_discovery_errors_and_a_permitted_empty_result() {
             .await
             .is_err()
     );
-    assert!(client.start("default".into(), machine.cwd(), None, None, None, None).await.is_ok());
+    assert!(!default.requires_model);
+    let ordinary = client.start("default".into(), machine.cwd(), None, None, None, None).await.unwrap();
+    assert!(ordinary.choice.is_none());
     for (failure, code) in [
         (ProviderError::Timeout, "discovery-timeout"),
         (ProviderError::Unavailable, "discovery"),
@@ -251,6 +263,10 @@ async fn program_profile_project_host_and_effort_are_independently_checked() {
     let code = service.catalog("code".into(), machine.cwd()).await.unwrap();
     assert_eq!(catalog.models[0].id, catalog.models[1].id);
     assert_ne!(catalog.models[0].selection, catalog.models[1].selection);
+    assert_ne!(catalog.models[0].binding, catalog.models[1].binding);
+    assert_ne!(catalog.models[0].binding, code.models[0].binding);
+    let project = service.catalog("team".into(), machine.dir("other")).await.unwrap();
+    assert_ne!(catalog.models[0].binding, project.models[0].binding);
     assert_eq!(catalog.models[0].availability, A::Ready);
     assert_eq!(catalog.models[1].availability, A::Ready);
     assert_eq!(catalog.models[2].availability, A::SignInRequired);
@@ -287,6 +303,8 @@ async fn program_profile_project_host_and_effort_are_independently_checked() {
         ));
     }
     revision.store(2, Ordering::SeqCst);
+    let changed = service.catalog("team".into(), machine.cwd()).await.unwrap();
+    assert_ne!(catalog.models[0].binding, changed.models[0].binding);
     assert!(matches!(
         service.start("team".into(), machine.cwd(), None, None, None, Some(current)).await,
         Err(DispatchError::Refused(_))
@@ -472,7 +490,12 @@ async fn revocation_stops_new_input_and_resume_requires_the_original_route() {
     assert_eq!(next.sessions().len(), 1);
     assert_eq!(next.sessions()[0].kind, resume);
     let same = next.with_provider_access(ready);
+    assert!(changed.sessions()[0].choice.is_none());
+    let saved = same.sessions().remove(0).choice.unwrap();
+    assert_eq!(saved.binding, catalog.models[0].binding);
     let reopened = same.start(resume, String::new(), None, None, None, None).await.unwrap();
+    assert_eq!(reopened.choice.as_ref().unwrap().binding, saved.binding);
+    assert_ne!(reopened.choice.as_ref().unwrap().selection, saved.selection);
     assert_eq!(reopened.id, id);
     assert_ne!(reopened.options.unwrap().selection, options.selection);
     same.send(id.clone(), AgentInput::Prompt("resumed".into())).await.unwrap();
@@ -537,7 +560,9 @@ async fn registry_sharing_does_not_delegate_profile_access_on_raw_or_structured_
         let conn = connect(blocked);
         let client = Dispatch::client(conn.clone());
         // Read access remains governed by the enclosing terminal-read policy.
-        assert_eq!(client.sessions().await.unwrap().len(), 1);
+        let visible = client.sessions().await.unwrap();
+        assert_eq!(visible.len(), 1);
+        assert!(visible[0].choice.is_none());
         assert_eq!(client.messages(id.clone(), session.started, None, 30).await.unwrap().cursor, 1);
         let raw = plexus::bytes::Bytes::from_static(b"should never send\n");
         let ty = conn
@@ -578,6 +603,7 @@ async fn an_explicit_program_profile_cannot_be_bypassed_by_omitting_the_choice()
     let machine = Machine::new();
     let service = machine.dispatch(json!({"profiled":{"agent":"claude","argv":["/bin/true"],"screen":false,
         "profile":"team-grant","provider":"team","access":"portable_key","models":[{"id":"writer"}]}}));
+    assert!(service.catalog("profiled".into(), machine.cwd()).await.unwrap().requires_model);
     for options in [None, Some(LaunchOptions { selection: None, model: None, mode: None, effort: None })] {
         assert!(matches!(
             service.start("profiled".into(), machine.cwd(), None, None, None, options).await,
@@ -614,4 +640,54 @@ async fn a_harness_bound_login_can_send_only_on_its_original_harness() {
     service.send(session.id.clone(), AgentInput::Prompt("existing sign-in".into())).await.unwrap();
     machine.receive("claude", "personal/writer", "existing sign-in", false).await;
     service.stop(session.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_public_binding_survives_refresh_and_reconnect_but_cannot_authorize_launch() {
+    let machine = Machine::new();
+    let mut model = shared();
+    model["argument"] = json!("private-model-alias");
+    let mut policy = program("claude", json!([model]));
+    policy["profile"] = json!("studio-1");
+    let base = machine.dispatch(json!({"pipe":policy.clone()}));
+    let writer = base.with_provider_access(ready).with_provider_env(bindings);
+    let read = |mount: Dispatch| async {
+        let client = Dispatch::client(connect(mount));
+        let catalog = client.catalog("pipe".into(), machine.cwd()).await.unwrap();
+        assert!(catalog.requires_model);
+        assert!(!serde_json::to_string(&catalog).unwrap().contains("private-model-alias"));
+        catalog.models.into_iter().next().unwrap()
+    };
+    let first = read(writer.clone()).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let next =
+        read(base.with_provider_access(ready).with_provider_env(|_| panic!("reading identity resolved a key")))
+            .await;
+    assert_eq!(first.binding, next.binding);
+    assert_ne!(first.selection, next.selection);
+    let config_change = machine
+        .dispatch(json!({"pipe":{ "attachments":false, "argv":policy["argv"],
+        "screen":false,"agent":"claude","profile":"studio-1","models":policy["models"]}}))
+        .with_provider_access(ready)
+        .with_provider_env(bindings);
+    assert_ne!(first.binding, read(config_change).await.binding);
+
+    let mut forged = select(&first, "high");
+    forged.selection = Some(first.binding.clone());
+    assert!(matches!(
+        writer.start("pipe".into(), machine.cwd(), None, None, None, Some(forged)).await,
+        Err(DispatchError::Refused(_))
+    ));
+    let session =
+        writer.start("pipe".into(), machine.cwd(), None, None, None, Some(select(&next, "high"))).await.unwrap();
+    assert!(writer.with_write_access(|| false).sessions()[0].choice.is_none());
+    let reconnect = Dispatch::client(connect(base.with_provider_access(ready).with_provider_env(bindings)));
+    let listed = reconnect.sessions().await.unwrap().remove(0);
+    assert!(!serde_json::to_string(&listed).unwrap().contains("private-model-alias"));
+    let choice = listed.choice.unwrap();
+    assert_eq!(choice.binding, first.binding);
+    assert_eq!(choice.profile, next.profile);
+    assert_eq!(choice.provider, next.provider);
+    assert_eq!(choice.id, next.id);
+    writer.stop(session.id).await.unwrap();
 }

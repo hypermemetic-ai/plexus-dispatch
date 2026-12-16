@@ -25,7 +25,8 @@ pub struct ProviderRequest {
 pub struct ProviderStatus {
     pub availability: ModelAvailability,
     /// Identify the authorized group and use grant as well as the profile
-    /// generation. Change it on registration, policy or account changes.
+    /// generation. Use an opaque identifier independent of the credential.
+    /// Change it on registration, configuration, policy or account changes.
     pub revision: String,
 }
 
@@ -98,6 +99,7 @@ impl ModelChoice {
             access: ProviderAccess::SignIn,
             availability: ModelAvailability::Unverified,
             reason: None,
+            binding: String::new(),
             selection: String::new(),
         }
     }
@@ -116,6 +118,7 @@ pub(crate) struct Approval {
     pub args: Vec<String>,
     pub grant: Option<Grant>,
     pub route: Option<String>,
+    pub choice: Option<ModelChoice>,
 }
 
 fn stale() -> DispatchError {
@@ -230,7 +233,57 @@ impl Providers {
     }
 }
 
+impl AgentProgram {
+    pub(crate) fn requires_model(&self) -> bool {
+        self.profile.is_some()
+            || matches!(self.access, Some(ProviderAccess::PortableKey | ProviderAccess::Delegated))
+    }
+}
+
+// Public identity intentionally excludes argv, model aliases, environment,
+// credential values, expiry and the selection's per-process salt. The host
+// revision identifies the access scope and changes on rotation or revocation.
+fn public_binding(
+    kind: &str,
+    cwd: &str,
+    program: &AgentProgram,
+    choice: &ModelChoice,
+    grant: Option<&Grant>,
+) -> Result<String, DispatchError> {
+    let scope = (
+        "dispatch.model-binding.v1",
+        kind,
+        cwd,
+        program.agent.name(),
+        (program.screen, program.plan, program.attachments, program.requires_model(), &program.efforts),
+        (
+            &choice.provider,
+            &choice.profile,
+            choice.access,
+            &choice.id,
+            &choice.efforts,
+            choice.availability,
+            &choice.source,
+        ),
+        grant.map(|g| g.revision.as_str()),
+    );
+    let encoded = serde_json::to_vec(&scope).map_err(|_| ProviderError::Unavailable)?;
+    Ok(format!("{:x}", Sha256::digest(encoded)))
+}
+
 impl Dispatch {
+    /// Watch-only and differently authorized mounts can still see history
+    /// under the terminal-read policy. Keep the profile identity scoped.
+    pub(crate) fn can_read_choice(&self, kind: &str, cwd: &str, original: &ModelChoice) -> bool {
+        if !(self.may_write)() {
+            return false;
+        }
+        let Ok(program) = self.registry.programs.structured(kind) else { return false };
+        let mut current = original.clone();
+        let Ok(grant) = self.providers.classify(kind, cwd, program, &mut current) else { return false };
+        public_binding(kind, cwd, program, &current, grant.as_ref()).is_ok_and(|id| id == original.binding)
+    }
+
     /// Bind the selection to one live host and a short issuance window.
     /// A separate fingerprint lets a machine-owned resume handle identify
     /// its original route after restart without persisting private settings.
@@ -245,25 +298,20 @@ impl Dispatch {
     ) -> Result<Approval, DispatchError> {
         let grant = self.providers.classify(kind, cwd, program, choice)?;
         let argument = program.models.as_ref().and_then(|ms| ms.get(index)).and_then(|m| m.argument.as_deref());
-        let revision = grant.as_ref().map(|g| g.revision.as_str());
-        let encoded = serde_json::to_vec(&(
-            kind,
-            cwd,
-            program.agent.name(),
-            &program.argv,
-            program.screen,
-            program.plan,
-            &program.efforts,
-            argument,
-            revision,
-            &*choice,
-        ))
-        .map_err(|_| ProviderError::Unavailable)?;
-        let route = format!("{:x}", Sha256::digest(encoded));
+        choice.binding = public_binding(kind, cwd, program, choice, grant.as_ref())?;
+        let mut private = Sha256::new();
+        private.update(b"dispatch.launch.v1");
+        private.update(choice.binding.as_bytes());
+        private.update((program.argv.len() as u64).to_le_bytes());
+        for arg in program.argv.iter().map(String::as_str).chain(argument) {
+            private.update((arg.len() as u64).to_le_bytes());
+            private.update(arg.as_bytes());
+        }
+        let route = format!("{:x}", private.finalize());
         let scope = self.registry.instance.hash_one(&route);
         let digest = Sha256::digest(format!("{scope}:{issued}:{index}:{route}"));
         choice.selection = format!("{issued}.{index}.{digest:x}");
-        Ok(Approval { grant, route: Some(route), args: Vec::new() })
+        Ok(Approval { grant, route: Some(route), ..Approval::default() })
     }
 
     pub(crate) fn public_catalog(&self, kind: &str, cwd: &std::path::Path) -> Result<ChatCatalog, DispatchError> {
@@ -288,10 +336,7 @@ impl Dispatch {
         let mut approved = Approval::default();
         let programs = &self.registry.programs;
         if options.as_ref().is_none_or(|o| o.model.is_none())
-            && programs.structured(kind).is_ok_and(|p| {
-                p.profile.is_some()
-                    || matches!(p.access, Some(ProviderAccess::PortableKey | ProviderAccess::Delegated))
-            })
+            && programs.structured(kind).is_ok_and(AgentProgram::requires_model)
         {
             return Err(DispatchError::Refused("this program requires a provider selection".into()));
         }
@@ -332,6 +377,7 @@ impl Dispatch {
             _ => return Err(stale()),
         };
         approved.args = program.launch_args(options, &catalog, index)?;
+        approved.choice = index.map(|i| catalog.models[i].clone());
         if let Some(grant) = &approved.grant {
             if !(self.may_write)() {
                 return Err(ProviderError::Refused.into());

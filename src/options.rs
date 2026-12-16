@@ -208,6 +208,7 @@ impl AgentProgram {
                 .unwrap_or_default()
         };
         Ok(ChatCatalog {
+            requires_model: self.requires_model(),
             attachments: self.attachments.unwrap_or(true),
             models,
             efforts,

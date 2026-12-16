@@ -293,6 +293,11 @@ else:
             Some(dispatch.catalog(kind.into(), machine.cwd()).await.unwrap().models[0].selection.clone());
         let session = dispatch.start(kind.into(), machine.cwd(), None, None, None, Some(request)).await.unwrap();
         assert_eq!(session.screen, kind != "pipe");
+        let selected = session.choice.as_ref().unwrap();
+        assert_eq!(selected.id, "local");
+        assert_eq!(selected.provider, "local");
+        assert!(selected.profile.is_none());
+        assert_eq!(selected.binding.len(), 64);
         assert_eq!(session.options.unwrap().model.as_deref(), Some("local"));
         let args: Vec<String> = tokio::time::timeout(Duration::from_secs(5), async {
             while !report.is_file() {
