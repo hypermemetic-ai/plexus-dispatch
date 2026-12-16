@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::events::{EventLog, claude::ClaudeEvents};
 use crate::dispatch::AgentInput;
+use crate::jsonl::Adapter;
 use crate::terminal::{Event, Events, Size, Snapshot, Spec, Status, Terminal, pty::end_all};
 
 const MAX_LINE: usize = 1024 * 1024;
@@ -16,6 +17,7 @@ const MAX_LINE: usize = 1024 * 1024;
 enum Input {
     Keys(Vec<u8>),
     Action(AgentInput),
+    Frame(Value),
 }
 
 struct State {
@@ -27,6 +29,7 @@ struct Pipe {
     pid: u32,
     size: Size,
     state: Arc<Mutex<State>>,
+    adapter: Option<Arc<Adapter>>,
 }
 
 // Also reaps on a failure to start any of the I/O threads.
@@ -41,20 +44,27 @@ impl Drop for Running {
 }
 
 pub(crate) fn headless(spec: Spec, log: Arc<EventLog>) -> io::Result<Box<dyn Terminal>> {
+    launch(spec, log, None)
+}
+
+pub(crate) fn launch(spec: Spec, log: Arc<EventLog>, adapter: Option<Arc<Adapter>>) -> io::Result<Box<dyn Terminal>> {
     let (flag,id) = match log.resume_id() {
         Some(id) => ("--resume",id.to_owned()),
         None => ("--session-id",super::session_id()?),
     };
     log.protect(&spec);
     let mut cmd = Command::new(&spec.argv[0]);
-    cmd.args(&spec.argv[1..]).args([flag, &id, "--print", "--verbose",
-        "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages"])
-        .env_clear().envs(spec.env).current_dir(spec.cwd)
+    cmd.args(&spec.argv[1..]);
+    if adapter.is_none() {
+        cmd.args([flag, &id, "--print", "--verbose",
+            "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages"]);
+    }
+    cmd.env_clear().envs(spec.env).current_dir(spec.cwd)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     // Every descendant of this session goes away with the session.
     unsafe { cmd.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }); }
     let mut running = Running(cmd.spawn()?);
-    log.remember(&id);
+    if adapter.is_none() { log.remember(&id); }
     let pid = running.0.id();
     let stdin = running.0.stdin.take().unwrap();
     let stdout = running.0.stdout.take().unwrap();
@@ -63,16 +73,18 @@ pub(crate) fn headless(spec: Spec, log: Arc<EventLog>) -> io::Result<Box<dyn Ter
     let events = Arc::new(Mutex::new(ClaudeEvents::new(&id)));
     let sending = events.clone();
     let writing = log.clone();
-    std::thread::Builder::new().name("dispatch-claude-input".into())
+    let output = adapter.clone();
+    let input = adapter.clone();
+    std::thread::Builder::new().name("dispatch-agent-input".into())
         .spawn(move || {
-            if write_lines(stdin, rx, &writing, &sending).is_err() {
-                writing.gap("Claude input could not be delivered", None);
+            if write_lines(stdin, rx, &writing, &sending, input.as_deref()).is_err() {
+                writing.gap("Agent input could not be delivered", None);
             }
         })?;
-    let reader = std::thread::Builder::new().name("dispatch-claude-output".into())
+    let reader = std::thread::Builder::new().name("dispatch-agent-output".into())
         .spawn(move || {
-            if read_lines(BufReader::new(stdout), &log, &events).is_err() {
-                log.gap("Claude stream-json read failed; items may be missing", None);
+            if read_lines(BufReader::new(stdout), &log, &events, output.as_deref()).is_err() {
+                log.gap("Agent stream read failed; items may be missing", None);
             }
         })?;
     let waiting = state.clone();
@@ -88,7 +100,7 @@ pub(crate) fn headless(spec: Spec, log: Arc<EventLog>) -> io::Result<Box<dyn Ter
         };
         for done in callbacks { done(); }
     })?;
-    Ok(Box::new(Pipe { pid, size: spec.size, state }))
+    Ok(Box::new(Pipe { pid, size: spec.size, state, adapter }))
 }
 
 fn write_message(stdin: &mut impl Write, events: &Mutex<ClaudeEvents>, log: &EventLog, prompt: &str) -> io::Result<()> {
@@ -106,12 +118,21 @@ fn write_lines(
     rx: mpsc::Receiver<Input>,
     log: &EventLog,
     events: &Mutex<ClaudeEvents>,
+    adapter: Option<&Adapter>,
 ) -> io::Result<()> {
     let mut line = Vec::new();
     let mut cr = false;
     let mut overflow = false;
     for input in rx {
         let bytes = match input {
+            Input::Frame(frame) => {
+                if adapter.is_some_and(|a| a.current(&frame)) {
+                    serde_json::to_writer(&mut stdin, &frame)?;
+                    stdin.write_all(b"\n")?;
+                    stdin.flush()?;
+                }
+                continue;
+            }
             Input::Keys(bytes) => bytes,
             Input::Action(AgentInput::Prompt(prompt)) => {
                 write_message(&mut stdin, events, log, &prompt)?;
@@ -150,7 +171,7 @@ fn write_lines(
     Ok(())
 }
 
-fn read_lines(mut reader: impl BufRead, log: &EventLog, events: &Mutex<ClaudeEvents>) -> io::Result<()> {
+fn read_lines(mut reader: impl BufRead, log: &EventLog, events: &Mutex<ClaudeEvents>, adapter: Option<&Adapter>) -> io::Result<()> {
     let mut line = Vec::new();
     let mut overflow = false;
     loop {
@@ -166,7 +187,10 @@ fn read_lines(mut reader: impl BufRead, log: &EventLog, events: &Mutex<ClaudeEve
                 log.gap("stream-json line exceeds 1 MiB", Some(1));
             } else if !line.is_empty() {
                 if let Ok(item) = serde_json::from_slice::<Value>(&line) {
-                    events.lock().unwrap().stream(log, &item);
+                    match adapter {
+                        Some(a) => a.stream(&item),
+                        None => events.lock().unwrap().stream(log, &item),
+                    }
                 } else {
                     log.gap("invalid stream-json line", Some(1));
                 }
@@ -175,7 +199,8 @@ fn read_lines(mut reader: impl BufRead, log: &EventLog, events: &Mutex<ClaudeEve
             overflow = false;
         }
         if eof {
-            if events.lock().unwrap().in_turn() { log.gap("Claude stream-json ended during a turn", None); }
+            if let Some(a) = adapter { a.close(); }
+            else if events.lock().unwrap().in_turn() { log.gap("Claude stream-json ended during a turn", None); }
             break
         }
     }
@@ -216,11 +241,19 @@ impl Terminal for Pipe {
         (None, futures::stream::once(async { Event::Failed("session has no screen".into()) }).boxed())
     }
     fn write(&self, bytes: Vec<u8>) -> io::Result<()> {
+        if self.adapter.is_some() { return Err(io::ErrorKind::Unsupported.into()); }
         if bytes.len() > MAX_LINE { return Err(io::Error::other("input exceeds 1 MiB")) }
         self.enqueue(Input::Keys(bytes))
     }
     fn agent_input(&self, action: AgentInput) -> io::Result<()> {
+        if let Some(adapter) = &self.adapter {
+            return adapter.send(action, |value| self.enqueue(Input::Frame(value)));
+        }
         self.enqueue(Input::Action(action))
+    }
+    fn answer(&self, request: &str, decision: &str) -> io::Result<()> {
+        self.adapter.as_ref().ok_or(io::ErrorKind::Unsupported)?
+            .answer(request, decision, |value| self.enqueue(Input::Frame(value)))
     }
     fn resize(&self, _: Size) -> io::Result<()> { Err(io::Error::other("session has no screen")) }
     fn stop(&self) -> oneshot::Receiver<Status> {

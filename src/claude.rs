@@ -18,7 +18,7 @@ use crate::events::{EventLog, claude::ClaudeEvents};
 use crate::terminal::Spec;
 
 #[path = "claude_pipe.rs"]
-mod pipe;
+pub(crate) mod pipe;
 pub(crate) use pipe::headless;
 
 const MAX_BODY: usize = 256 * 1024;

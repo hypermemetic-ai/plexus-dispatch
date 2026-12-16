@@ -40,6 +40,7 @@ impl AgentProgram {
         if self.provider.as_deref().is_some_and(|s| !token(s))
             || self.profile.as_deref().is_some_and(|s| !token(s))
             || self.model_catalog.as_ref().is_some_and(|p| !p.is_absolute())
+            || (matches!(self.agent, Agent::Jsonl) && self.model_catalog.is_some())
             || models.len() > MAX_MODELS
             || !valid_efforts(self.efforts.as_deref().unwrap_or_default())
             || models.iter().any(|m| {
@@ -79,7 +80,7 @@ impl AgentProgram {
     fn skill_prefix(&self) -> char {
         match self.agent {
             Agent::Codex => '$',
-            Agent::Claude => '/',
+            Agent::Claude | Agent::Jsonl => '/',
         }
     }
 
@@ -120,6 +121,7 @@ impl AgentProgram {
             return false;
         }
         match self.agent {
+            Agent::Jsonl => false,
             Agent::Claude => !self.flag("--permission-mode") && !self.flag("--dangerously-skip-permissions"),
             Agent::Codex => {
                 self.screen != Some(false)
@@ -132,6 +134,7 @@ impl AgentProgram {
     pub(crate) fn choices(&self, programs: &Programs) -> Result<ChatCatalog, DispatchError> {
         let end = self.flag("--");
         let (fixed_model, fixed_effort) = match self.agent {
+            Agent::Jsonl => (false, self.flag("--effort")),
             Agent::Claude => (
                 programs.env.contains_key("ANTHROPIC_MODEL"),
                 self.flag("--effort") || programs.env.contains_key("CLAUDE_CODE_EFFORT_LEVEL"),
@@ -178,10 +181,10 @@ impl AgentProgram {
             }
             choice.profile = configured.and_then(|m| m.profile.as_ref()).or(self.profile.as_ref()).cloned();
             choice.access = configured.and_then(|m| m.access).or(self.access).unwrap_or_else(|| {
-                if choice.provider == self.agent.provider() {
-                    ProviderAccess::SignIn
-                } else if choice.provider == "local" {
+                if choice.provider == "local" {
                     ProviderAccess::Local
+                } else if choice.provider == self.agent.provider() {
+                    ProviderAccess::SignIn
                 } else {
                     ProviderAccess::Unsupported
                 }
@@ -209,7 +212,7 @@ impl AgentProgram {
         };
         Ok(ChatCatalog {
             requires_model: self.requires_model(),
-            attachments: self.attachments.unwrap_or(true),
+            attachments: self.attachments.unwrap_or(!matches!(self.agent, Agent::Jsonl)),
             models,
             efforts,
             modes: if self.plan_available() { vec!["plan".into()] } else { Vec::new() },
@@ -238,6 +241,7 @@ fn provider_models(program: &AgentProgram, programs: &Programs) -> Result<Vec<Mo
         )
     };
     Ok(match agent {
+        Agent::Jsonl => Vec::new(),
         Agent::Claude => vec![
             choice("opus", "Opus", 5),
             choice("fable", "Fable", 5),
@@ -269,8 +273,11 @@ fn add(commands: &mut Commands, name: &str, description: &str, kind: &str) {
 }
 
 fn builtin_commands(p: &AgentProgram, commands: &mut Commands) {
-    add(commands, "/compact", "Summarize the conversation to free up context.", "command");
+    if !matches!(p.agent, Agent::Jsonl) {
+        add(commands, "/compact", "Summarize the conversation to free up context.", "command");
+    }
     match p.agent {
+        Agent::Jsonl => (),
         Agent::Claude => {
             add(commands, "/goal", "Show the goal, set one with /goal <text>, or use /goal clear.", "command");
             add(commands, "/context", "Show context usage.", "command");
@@ -360,7 +367,7 @@ impl AgentProgram {
                 return Err(DispatchError::Refused("effort is not listed for this model".into()));
             }
             match self.agent {
-                Agent::Claude => args.extend(["--effort".to_owned(), effort.clone()]),
+                Agent::Claude | Agent::Jsonl => args.extend(["--effort".to_owned(), effort.clone()]),
                 Agent::Codex => {
                     args.extend(["-c".to_owned(), format!("model_reasoning_effort=\"{effort}\"")]);
                     // The Codex plan mode has an independent default.
@@ -411,6 +418,7 @@ mod discovery {
         let (key, dir) = match agent {
             Agent::Codex => ("CODEX_HOME", ".codex"),
             Agent::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
+            Agent::Jsonl => return None,
         };
         if programs.env.contains_key(key) { root(programs, key) } else { child(&root(programs, "HOME")?, dir) }
     }
@@ -488,6 +496,7 @@ mod discovery {
         let name = path.file_name().and_then(|f| f.to_str()).ok_or_else(invalid)?;
         let bytes = read_models(regular(&folder, name).ok_or_else(invalid)?, 900)?;
         let models: Vec<_> = match agent {
+            Agent::Jsonl => return Err(invalid()),
             Agent::Codex => {
                 let list: Codex = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
                 list.data
@@ -680,6 +689,7 @@ mod discovery {
             }
         };
         match p.agent {
+            Agent::Jsonl => (),
             Agent::Claude => {
                 let sources = p.values("--setting-sources").last();
                 let allowed = |source| sources.is_none_or(|s| s.split(',').any(|v| v.trim() == source));

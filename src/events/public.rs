@@ -161,7 +161,7 @@ pub(super) fn fields(v: &Value, names: &[&str]) -> Value {
 }
 
 impl Source {
-    pub(super) fn native(&self, log: &EventLog, name: &str, data: &Value) {
+    pub(crate) fn native(&self, log: &EventLog, name: &str, data: &Value) {
         if name.is_empty() || private(name) || carries_credential(name) {
             return;
         }

@@ -579,3 +579,34 @@ impl Replay {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod approval_events {
+    use super::*;
+
+    #[test]
+    fn tui_wait_is_public_but_the_request_is_private() {
+        let log = EventLog::new("origin", "codex");
+        let mut history = History::default();
+        history.begin("turn", "prompt", &log);
+        let request = json!({"id":"approval-id","method":"item/commandExecution/requestApproval",
+            "params":{"threadId":"thread","secret":"not public"}});
+        assert!(!is_notification(&request,"thread"));
+        let status = |flags: Value| json!({"method":"thread/status/changed",
+            "params":{"threadId":"thread","status":{"type":"active","activeFlags":flags,"private":"not public"}}});
+        history.notify(status(json!(["waitingOnApproval"])),&log,false);
+        history.notify(json!({"method":"serverRequest/resolved","params":{"requestId":"approval-id"}}),&log,false);
+        history.notify(status(json!([])),&log,false);
+        history.item(None,&json!({"id":"execution","type":"commandExecution","status":"declined"}),true,false,&log);
+        history.end("turn",&json!({"status":"interrupted"}),&log);
+        let rows=log.page(None,30).messages;
+        assert!(rows.iter().all(|row|row.turn.as_deref()==Some("turn")));
+        assert!(matches!(&rows[1].response, AgentResponse::Native{name,data} if
+            name=="thread/status/changed" && data.0.contains("waitingOnApproval") && !data.0.contains("not public")));
+        assert!(rows.iter().any(|row| matches!(&row.response,
+            AgentResponse::InputResolved {outcome,by:None,..} if outcome=="resolved")));
+        assert!(rows.iter().any(|row| matches!(&row.response,
+            AgentResponse::ToolResult {status:Some(status),is_error:true,..} if status=="declined")));
+        assert!(matches!(&rows.last().unwrap().response,AgentResponse::TurnTerminal {status,..} if status=="interrupted"));
+    }
+}

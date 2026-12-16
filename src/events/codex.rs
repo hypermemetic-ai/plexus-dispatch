@@ -174,6 +174,18 @@ impl CodexEvents {
         let emit = |r| source.emit(log, r);
         let delta = || string(p, &["delta", "message"]).map(|s| text(&s));
         match method {
+            // This observer never receives the TUI's actionable RPC. Keep
+            // just the public wait state, including its falling edge, with
+            // the original turn on both the live and replay paths.
+            "thread/status/changed" => {
+                let status = &p["status"];
+                let Some(kind) = status["type"].as_str() else { return };
+                let flags: Vec<_> = status["activeFlags"].as_array().into_iter().flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|s| matches!(*s, "waitingOnApproval" | "waitingOnUserInput"))
+                    .collect();
+                source.native(log, method, &json!({"status":{"type":kind,"activeFlags":flags}}));
+            }
             "item/agentMessage/delta" => {
                 if let Some(text) = delta() {
                     emit(R::TextDelta { text });

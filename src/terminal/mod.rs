@@ -110,6 +110,10 @@ pub trait Terminal: Send + Sync {
     fn agent_input(&self, _: crate::dispatch::AgentInput) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
+    /// Only a framed adapter holding this exact request can accept a reply.
+    fn answer(&self, _: &str, _: &str) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     fn resize(&self, size: Size) -> io::Result<()>;
     /// End the program and everything in its process group and session,
     /// and free the terminal. Answers once it has ended.

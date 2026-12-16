@@ -19,6 +19,8 @@ pub struct Programs {
     #[serde(skip)]
     pub(crate) directory: Option<PathBuf>,
     #[serde(skip)]
+    pub(crate) conversations: Option<PathBuf>,
+    #[serde(skip)]
     pub(crate) saved: std::sync::Mutex<BTreeMap<String,crate::saved::Saved>>,
     pub(crate) programs: BTreeMap<String, Program>,
     pub(crate) folders: Vec<PathBuf>,
@@ -36,11 +38,12 @@ impl std::fmt::Debug for Programs {
 pub(crate) enum Agent {
     Claude,
     Codex,
+    Jsonl,
 }
 
 impl Agent {
     pub(crate) fn name(self) -> &'static str {
-        match self { Self::Claude => "claude", Self::Codex => "codex" }
+        match self { Self::Claude => "claude", Self::Codex => "codex", Self::Jsonl => "jsonl" }
     }
 }
 
@@ -123,8 +126,8 @@ impl Programs {
         let mut list: Self = serde_json::from_reader(file)?;
         for (name, program) in &list.programs {
             let (argv, agent, screen) = program.launch();
-            if !screen && !matches!(agent, Some(Agent::Claude)) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "only Claude supports screen:false"));
+            if !screen && !matches!(agent, Some(Agent::Claude | Agent::Jsonl)) || screen && matches!(agent, Some(Agent::Jsonl)) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "jsonl requires screen:false, only Claude and jsonl support it"));
             }
             if let Program::Agent(p) = program {
                 p.validate_options()?;
@@ -146,6 +149,7 @@ impl Programs {
             list.saved = std::sync::Mutex::new(crate::saved::load(&list, dir.clone())?);
             list.directory = Some(dir);
         }
+        list.conversations = Some(path.with_file_name("dispatch-conversations"));
         Ok(list)
     }
 

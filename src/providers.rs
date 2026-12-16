@@ -83,6 +83,7 @@ impl Agent {
         match self {
             Self::Codex => "openai",
             Self::Claude => "anthropic",
+            Self::Jsonl => "local",
         }
     }
 }
@@ -166,6 +167,7 @@ impl Providers {
                     let allowed = match request.harness.as_str() {
                         "codex" => matches!(name.as_str(), "OPENAI_API_KEY" | "CODEX_API_KEY"),
                         "claude" => matches!(name.as_str(), "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN"),
+                        "jsonl" => name == "DISPATCH_PROVIDER_TOKEN",
                         _ => false,
                     };
                     allowed
@@ -344,6 +346,11 @@ impl Dispatch {
     ) -> Result<Approval, DispatchError> {
         let mut approved = Approval::default();
         let programs = &self.registry.programs;
+        if programs.structured(kind).is_ok_and(|p| matches!(p.agent, Agent::Jsonl)) {
+            // A machine can share its launch environment across programs.
+            // Give this adapter only an explicitly approved route binding.
+            env.retain(|key, _| !crate::events::credential(key));
+        }
         if options.as_ref().is_none_or(|o| o.model.is_none())
             && programs.structured(kind).is_ok_and(AgentProgram::requires_model)
         {
