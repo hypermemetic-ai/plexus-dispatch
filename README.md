@@ -540,7 +540,7 @@ during a downgrade, separate live and replay cursors, resize, process
 group cleanup and query replies.
 
 The Locus host shares the same Dispatch sessions between the owner’s
-terminal and the paired browser. See the sibling [simple-relay README](../simple-relay/README.md).
+terminal and the paired browser. See the sibling [plexus-relay README](../plexus-relay/README.md).
 
 Part of Plexus. This Linux backend uses `/proc` for process-group cleanup
 and directory descriptors.
