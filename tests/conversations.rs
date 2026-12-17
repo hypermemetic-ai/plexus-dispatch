@@ -72,9 +72,13 @@ impl Computer {
     }
 
     fn load(&self) -> Dispatch {
+        self.load_from(&self.path("dispatch.json"))
+    }
+
+    fn load_from(&self, config: &Path) -> Dispatch {
         Dispatch::new(
             Box::new(terminal::pty::Pty),
-            Programs::load(&self.path("dispatch.json")).unwrap(),
+            Programs::load(config).unwrap(),
         )
         .with_conversation_key([self.key; 32])
         .with_harness_history(true)
@@ -358,6 +362,95 @@ async fn signed_handoffs_are_local_to_the_executing_registration_and_survive_rec
             .turns
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn linked_home_preserves_a_legacy_session_and_its_first_handoff() {
+    let computer = Computer::new(1);
+    let alias = tempfile::tempdir().unwrap();
+    let home = alias.path().join("home");
+    std::os::unix::fs::symlink(computer.files.path(), &home).unwrap();
+    // An earlier failed open left an empty owner-only file on this host.
+    let storage = computer.path("dispatch-conversations");
+    fs::create_dir(&storage).unwrap();
+    fs::set_permissions(&storage, fs::Permissions::from_mode(0o700)).unwrap();
+    let db = storage.join("history.db");
+    fs::File::create(&db).unwrap();
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let dispatch = computer.load_from(&home.join("dispatch.json"));
+    let first = computer.start(&dispatch).await;
+    let original = dispatch.threads().await.unwrap().remove(0);
+    assert_eq!(original.sequence, 0);
+    assert_eq!(first.conversation.as_ref(), Some(&original.conversation));
+    assert!(first.destination.is_some());
+    let next = computer.start(&dispatch).await;
+    let assigned = dispatch
+        .assign(
+            next.id.clone(),
+            next.started,
+            first.conversation.clone(),
+            nonce(&next, A),
+            Some(original.proof),
+        )
+        .await
+        .unwrap();
+    assert_eq!(assigned.conversation, original.conversation);
+    assert_eq!(assigned.sequence, 1);
+    assert_ne!(assigned.session, first.id);
+    dispatch
+        .submit(assigned.turn.clone(), "Next agent".into())
+        .await
+        .unwrap();
+    completed(&dispatch, &assigned.turn).await;
+    assert_eq!(
+        computer
+            .received()
+            .iter()
+            .filter(|m| m[0] == "prompt")
+            .count(),
+        1
+    );
+    dispatch.stop(next.id).await.unwrap();
+    dispatch.stop(first.id).await.unwrap();
+    drop(dispatch);
+
+    // Reopen using the physical path. Both handles must still agree.
+    let reopened = computer.load_from(&computer.path("dispatch.json").canonicalize().unwrap());
+    let records = reopened.threads().await.unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(
+        records
+            .iter()
+            .all(|r| r.conversation == original.conversation)
+    );
+    assert_eq!(
+        reopened.delivery(assigned.turn).await.unwrap().status,
+        "complete"
+    );
+}
+
+#[tokio::test]
+async fn never_follow_a_link_in_place_of_conversation_storage() {
+    use std::os::unix::fs::symlink;
+    let computer = Computer::new(1);
+    let storage = computer.path("dispatch-conversations");
+    let other = computer.path("other");
+    fs::create_dir(&other).unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&other, &storage).unwrap();
+    assert!(computer.load().threads().await.is_err());
+    assert!(!other.join("history.db").exists());
+
+    fs::remove_file(&storage).unwrap();
+    fs::create_dir(&storage).unwrap();
+    fs::set_permissions(&storage, fs::Permissions::from_mode(0o700)).unwrap();
+    let sentinel = other.join("private");
+    fs::File::create(&sentinel).unwrap();
+    fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(&sentinel, storage.join("history.db")).unwrap();
+    assert!(computer.load().threads().await.is_err());
+    assert_eq!(fs::metadata(sentinel).unwrap().len(), 0);
 }
 
 #[tokio::test]

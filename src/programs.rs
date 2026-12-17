@@ -149,7 +149,12 @@ impl Programs {
             list.saved = std::sync::Mutex::new(crate::saved::load(&list, dir.clone())?);
             list.directory = Some(dir);
         }
-        list.conversations = Some(path.with_file_name("dispatch-conversations"));
+        // SQLite's NOFOLLOW checks every component. Resolve the trusted
+        // configuration directory (e.g. /home -> /var/home) before adding
+        // either protected name. Ledger::open still refuses links at
+        // dispatch-conversations and history.db.
+        let config_dir = path.with_file_name(".").canonicalize()?;
+        list.conversations = Some(config_dir.join("dispatch-conversations"));
         Ok(list)
     }
 
